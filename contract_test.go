@@ -209,6 +209,7 @@ func TestOpenedPaneLayoutFields(t *testing.T) {
 	}{
 		{"default", openedPane{Layout: "default", LayoutApplied: true}},
 		{"isolated", openedPane{Isolated: true, Layout: "default", LayoutApplied: true}},
+		{"window", openedPane{Window: true, Layout: "default", LayoutApplied: true}},
 		{"grid applied", openedPane{Layout: "agent-grid", LayoutApplied: true}},
 		{"grid refused", openedPane{Layout: "agent-grid", LayoutApplied: false,
 			LayoutDetail: "the window holds a pane the user opened, so no pane was moved or resized"}},
@@ -275,7 +276,9 @@ func TestNoResponseCarriesAnId(t *testing.T) {
 		},
 		"closedPane":    closedPane{Slot: 1, Action: actionError, Detail: realFailure},
 		"slotListing":   slotListing{Slot: 2, Isolated: true, Origin: originCreated, ForegroundCmd: "python3", IsAlive: true},
+		"windowListing": slotListing{Slot: 3, Window: true, Origin: originCreated, ForegroundCmd: "zsh", IsAlive: true},
 		"openedPane":    openedPane{slotResolution: slotResolution{Slot: 2, Created: creating(true)}, Isolated: true},
+		"windowPane":    openedPane{slotResolution: slotResolution{Slot: 3, Created: creating(true)}, Window: true},
 		"oneShotResult": oneShotResult{Output: "x", ExitCode: 0, TimedOut: false},
 	} {
 		data, err := json.Marshal(response)
@@ -727,11 +730,16 @@ func TestIsolatedIsDeclaredOnCreatingToolsOnly(t *testing.T) {
 	c := newMCPClient(t)
 	for name, schema := range toolSchemas(t, c) {
 		props, _ := schema["properties"].(map[string]any)
-		_, declared := props["isolated"]
 		want := containsString(creating, name)
-		if declared != want {
-			t.Errorf("%s declares isolated=%v, want %v (the six tools that can open a pane declare "+
-				"it; the four reading tools and the two registry tools do not)", name, declared, want)
+		for _, arg := range []string{"isolated", "window"} {
+			if _, declared := props[arg]; declared != want {
+				t.Errorf("%s declares %s=%v, want %v (the six tools that can open a pane declare "+
+					"it; the four reading tools and the two registry tools do not)", name, arg, declared, want)
+			}
+		}
+		// label names a slot's pane, which only open-pane is about.
+		if _, declared := props["label"]; declared != (name == "open-pane") {
+			t.Errorf("%s declares label=%v, want it on open-pane only", name, declared)
 		}
 	}
 
@@ -745,6 +753,13 @@ func TestIsolatedIsDeclaredOnCreatingToolsOnly(t *testing.T) {
 	}
 	if got := res.text(t, "capture-pane"); got != isolatedNotAcceptedText {
 		t.Errorf("capture-pane refused isolated with %q, want exactly %q", got, isolatedNotAcceptedText)
+	}
+	res = callTool(t, c, "capture-pane", map[string]any{"slot": 1, "window": true})
+	if !res.IsError {
+		t.Fatalf("capture-pane accepted window: %v", res)
+	}
+	if got := res.text(t, "capture-pane"); got != windowNotAcceptedText {
+		t.Errorf("capture-pane refused window with %q, want exactly %q", got, windowNotAcceptedText)
 	}
 }
 
@@ -952,6 +967,16 @@ func TestClosePaneRefusesAStatedKind(t *testing.T) {
 		}
 	}
 
+	for _, stated := range []any{true, false} {
+		res := callTool(t, c, "close-pane", map[string]any{"slot": 2, "window": stated})
+		if !res.IsError {
+			t.Fatalf("close-pane accepted window:%v: %v", stated, res)
+		}
+		if got := res.text(t, "close-pane"); got != closeWindowNotAcceptedText {
+			t.Errorf("close-pane refused window:%v with %q, want exactly %q", stated, got, closeWindowNotAcceptedText)
+		}
+	}
+
 	// The refusal is not a no-op dressed as one: the pane it would have killed
 	// is still there.
 	if !paneExists(t, pane) {
@@ -983,7 +1008,7 @@ func TestPaneArgumentsAreRefusedWhereThereIsNoPane(t *testing.T) {
 	c, _ := agentPaneFixture(t)
 
 	for _, tool := range []string{"list-slots", "notify"} {
-		for _, arg := range []any{"slot", "isolated"} {
+		for _, arg := range []any{"slot", "isolated", "window"} {
 			name, _ := arg.(string)
 			args := map[string]any{"message": "hello"}
 			if name == "slot" {

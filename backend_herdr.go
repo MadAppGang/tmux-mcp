@@ -379,6 +379,50 @@ func (b *herdrBackend) OpenBeside(ctx context.Context, place placement, s agentS
 	return pane, nil
 }
 
+// OpenWindow opens a tab in the agent's workspace with --no-focus, so the
+// user stays where they are, and records its pane in the order OpenBeside
+// does: the registry record, then this session's owners entry with kind
+// "window". A window slot is never stamped into the layout store, so it is in
+// no agent's grid. herdr's answer names the new tab's root pane and its
+// terminal, so no second lookup is needed. The label is passed as an argument,
+// which herdr shows as it is.
+func (b *herdrBackend) OpenWindow(ctx context.Context, s agentSession, title string) (paneRef, error) {
+	if s.pane.empty() {
+		return paneRef{}, errNoWindow
+	}
+	agent, err := b.paneGet(ctx, s.pane.target())
+	if err != nil {
+		return paneRef{}, err
+	}
+	args := []string{"tab", "create", "--workspace", agent.WorkspaceID, "--label", title, "--no-focus"}
+	if b.cwd != "" {
+		args = append(args, "--cwd", b.cwd)
+	}
+	var res struct {
+		RootPane herdrPane `json:"root_pane"`
+	}
+	if err := b.runJSON(ctx, &res, args...); err != nil {
+		return paneRef{}, err
+	}
+	if res.RootPane.PaneID == "" {
+		return paneRef{}, errors.New("the new tab reported no pane")
+	}
+	pane := newPaneRef(res.RootPane.PaneID)
+	_ = b.reg.upsert(herdrEntry{PaneID: res.RootPane.PaneID, TerminalID: res.RootPane.TerminalID, Owner: ownerAgent})
+	owner := herdrOwner{
+		PaneID: res.RootPane.PaneID, TerminalID: res.RootPane.TerminalID,
+		AgentSession: s.mark(), Kind: string(paneWindow),
+	}
+	if err := b.owners.upsert(func() (map[string]string, error) { return b.livePanes(ctx) }, owner); err != nil {
+		// See OpenBeside. Closing the tab's only pane closes the tab.
+		undoCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), partialMarkUndoTimeout)
+		defer cancel()
+		_ = b.Close(undoCtx, pane)
+		return paneRef{}, err
+	}
+	return pane, nil
+}
+
 func (b *herdrBackend) OpenIsolated(ctx context.Context) (paneRef, error) {
 	if b.iso == nil {
 		return paneRef{}, errNoIsolatedHere
@@ -389,6 +433,10 @@ func (b *herdrBackend) OpenIsolated(ctx context.Context) (paneRef, error) {
 // Close closes the pane and then forgets it. A record left behind by a failed
 // removal is harmless: the pane it names is gone, so the witness no longer
 // confirms it and the next read drops it.
+//
+// A window slot is closed the same way, by its pane and never by its tab:
+// herdr removes a tab when its last pane closes, and a pane the user opened in
+// that tab keeps the tab and is left alone.
 func (b *herdrBackend) Close(ctx context.Context, p paneRef) error {
 	if isolatedRef(p) {
 		return b.iso.Close(ctx, p)
@@ -858,6 +906,27 @@ func (b *herdrBackend) SetTitle(ctx context.Context, p paneRef, title string) er
 		return err
 	}
 	_, err := b.run(ctx, "pane", "rename", p.target(), title)
+	return err
+}
+
+// SetWindowTitle renames the tab holding p, read through `pane get`, when p is
+// the only pane in it. As under tmux, the count and the rename are two calls.
+func (b *herdrBackend) SetWindowTitle(ctx context.Context, p paneRef, title string) error {
+	if isolatedRef(p) {
+		return nil
+	}
+	pane, err := b.paneGet(ctx, p.target())
+	if err != nil {
+		return err
+	}
+	panes, err := b.layout(ctx, p.target())
+	if err != nil {
+		return err
+	}
+	if _, mine := panes[pane.PaneID]; len(panes) != 1 || !mine {
+		return nil
+	}
+	_, err = b.run(ctx, "tab", "rename", pane.TabID, title)
 	return err
 }
 

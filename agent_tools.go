@@ -87,6 +87,7 @@ type closedPane struct {
 type slotListing struct {
 	Slot          int    `json:"slot"`
 	Isolated      bool   `json:"isolated"`
+	Window        bool   `json:"window"`
 	Origin        string `json:"origin"` // "created" | "adopted"
 	ForegroundCmd string `json:"foregroundCmd"`
 	IsAlive       bool   `json:"isAlive"`
@@ -131,6 +132,7 @@ func registerSendKeys(s *server.MCPServer, sl *slots) {
 		),
 		slotProperty(),
 		isolatedProperty(),
+		windowProperty(),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		// keys is validated before the pane is resolved, and the order matters:
 		// resolution can CREATE a pane, and a call that is going to be rejected
@@ -174,6 +176,7 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 		),
 		slotProperty(),
 		isolatedProperty(),
+		windowProperty(),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		// Every required argument is validated, and the prompt regex compiled,
 		// before the pane is resolved: resolution can create a pane, and a call
@@ -304,6 +307,7 @@ func registerExecuteCommand(s *server.MCPServer, sl *slots) {
 		),
 		slotProperty(),
 		isolatedProperty(),
+		windowProperty(),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		// command first: resolution can create a pane, and a call that will be
 		// rejected for a missing argument must not leave a split behind.
@@ -334,6 +338,7 @@ func registerExecuteCommand(s *server.MCPServer, sl *slots) {
 			return runOneShot(ctx, sl, command)
 		}
 
+		sl.retitleForCommand(ctx, tgt, command)
 		outcome, err := sl.execInPane(ctx, tgt.Ref, command)
 		if err != nil {
 			return mcp.NewToolResultErrorFromErr("failed to execute command",
@@ -466,6 +471,7 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 		),
 		slotProperty(),
 		isolatedProperty(),
+		windowProperty(),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		command, err := req.RequireString("command")
 		if err != nil {
@@ -522,6 +528,7 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 		// pattern, and reported as a timeout despite having succeeded.
 		baseline, _ := sl.b.Capture(ctx, pane, 0, false)
 
+		sl.retitleForCommand(ctx, tgt, command)
 		if err := sl.sendValidated(ctx, pane, command, true, true); err != nil {
 			return nil, fmt.Errorf("failed to send command: slot %d: %w", tgt.Slot, err)
 		}
@@ -567,6 +574,7 @@ func registerWriteToDisplay(s *server.MCPServer, sl *slots) {
 		),
 		slotProperty(),
 		isolatedProperty(),
+		windowProperty(),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		// text is validated before the pane is resolved, and the order matters:
 		// resolution can CREATE a pane, and a call that is going to be rejected
@@ -726,18 +734,23 @@ func registerOpenPane(s *server.MCPServer, sl *slots) {
 		// decides the placement — beside the agent for slot 1, stacked under it
 		// for slot 2, and so on. A caller cannot ask for a layout it is not
 		// looking at.
-		mcp.WithDescription("Get a pane to work in, beside the agent, in the window the user is "+
-			"already looking at. With no arguments it returns helper slot 1, creating it if "+
-			"needed; slot:2, slot:3 … give further panes. Repeated calls for the same slot return "+
-			"the SAME pane (created:false), so a process started there is still there next time. "+
-			"With isolated:true the pane is opened where nobody can see it instead. "+
-			"layout:\"agent-grid\" lays the agent's visible slots out as a grid beside it and keeps "+
-			"it that way after every open and close; the response's layout is the window's mode, "+
-			"and layoutApplied:false comes with layoutDetail saying why the grid was not applied. "+
-			"The slot still opens either way."),
+		mcp.WithDescription("Get a pane to work in. A slot is one of three kinds: beside the agent, "+
+			"in the window the user is already looking at (the default); in a window of its own "+
+			"(window:true: a new window in the user's terminal session, or a new tab under herdr, "+
+			"named agent:N, without moving the user's focus); or isolated, where nobody can see it "+
+			"(isolated:true). With no arguments it returns helper slot 1, creating it if needed; "+
+			"slot:2, slot:3 … give further panes. Repeated calls for the same slot return the SAME "+
+			"pane (created:false), so a process started there is still there next time; isolated "+
+			"and window in the response say which kind it is. label names the slot on screen. "+
+			"layout:\"agent-grid\" lays the agent's slots beside it out as a grid and keeps it that "+
+			"way after every open and close; the response's layout is the window's mode, and "+
+			"layoutApplied:false comes with layoutDetail saying why the grid was not applied. The "+
+			"slot still opens either way."),
 		slotProperty(),
 		isolatedProperty(),
+		windowProperty(),
 		layoutProperty(),
+		labelProperty(),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		tgt, outcome, err := sl.resolveSlotWithLayout(ctx, req)
 		if err != nil {
@@ -746,6 +759,7 @@ func registerOpenPane(s *server.MCPServer, sl *slots) {
 		return jsonResult(openedPane{
 			slotResolution: slotResolution{Slot: tgt.Slot, Created: creating(tgt.Created)},
 			Isolated:       tgt.Isolated,
+			Window:         tgt.Window,
 			Layout:         string(outcome.Mode),
 			LayoutApplied:  outcome.Applied,
 			LayoutDetail:   outcome.Detail,
@@ -952,8 +966,9 @@ func registerClosePane(s *server.MCPServer, sl *slots) {
 		mcp.WithDescription("Close a helper pane the agent is finished with. Panes this server "+
 			"created are killed; a pane the user opened is never killed — it is interrupted (C-c) "+
 			"and released. With no arguments it closes helper slot 1; slot:\"all\" "+
-			"closes every helper pane this server opened, visible and isolated alike. Closing a "+
-			"slot that was never opened is not an error."),
+			"closes every slot this agent session holds, of every kind: beside the agent, in a "+
+			"window of its own, and isolated. A window slot's window goes with it unless the user "+
+			"opened a pane there too. Closing a slot that was never opened is not an error."),
 		closeSlotProperty(),
 		mcp.WithDestructiveHintAnnotation(true),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -981,11 +996,13 @@ func registerClosePane(s *server.MCPServer, sl *slots) {
 
 func registerListSlots(s *server.MCPServer, sl *slots) {
 	addAgenticTool(s, mcp.NewTool("list-slots",
-		mcp.WithDescription("List the helper slots this agent has open, with what is running in "+
-			"each. origin is \"created\" for a pane this server opened and \"adopted\" for a "+
-			"shell of the user's that an earlier version took over, and isolated tells the panes nobody can "+
-			"see from the ones beside the user. Panes belonging to other agents, and the user's "+
-			"own panes, are not listed — this is what THIS agent has, not what is on screen."),
+		mcp.WithDescription("List the helper slots this agent session has open, with what is "+
+			"running in each. origin is \"created\" for a pane this server opened and \"adopted\" "+
+			"for a shell of the user's that an earlier version took over; isolated marks the panes "+
+			"nobody can see, window the slots in a window of their own, and a slot with neither is "+
+			"beside the agent. Only this session's slots are listed: panes belonging to other "+
+			"agents or earlier sessions, and the user's own panes, are not — this is what THIS "+
+			"agent has, not what is on screen."),
 		// No readOnlyHint, and here the reason is not the one capture-pane gives.
 		// Reading the registry is mildly MUTATING by design: it clears a stale
 		// slot marker off this server's own pane and heals duplicate claims,

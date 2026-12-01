@@ -43,7 +43,7 @@ func sessionSeesNothingInSamePane(t *testing.T, b Backend) {
 	ctx := context.Background()
 	playSession(t, 4101, "1700000000.000001")
 	first := newSlots(b)
-	opened, err := first.resolveHelper(ctx, 1, kindVisible)
+	opened, err := first.resolveHelper(ctx, 1, kindUnstated)
 	if err != nil {
 		t.Fatalf("the first session's slot 1: %v", err)
 	}
@@ -57,7 +57,7 @@ func sessionSeesNothingInSamePane(t *testing.T, b Backend) {
 	if len(listed) != 0 {
 		t.Errorf("a new session in the same pane lists %+v; the slots of the session before it are not its own", listed)
 	}
-	again, err := second.resolveHelper(ctx, 1, kindVisible)
+	again, err := second.resolveHelper(ctx, 1, kindUnstated)
 	if err != nil {
 		t.Fatalf("the second session's slot 1: %v", err)
 	}
@@ -67,7 +67,7 @@ func sessionSeesNothingInSamePane(t *testing.T, b Backend) {
 	}
 
 	// The first session's slot is still its own.
-	mine, err := first.resolveHelper(ctx, 1, kindVisible)
+	mine, err := first.resolveHelper(ctx, 1, kindUnstated)
 	if err != nil || mine.Created || mine.Ref != opened.Ref {
 		t.Errorf("the first session's slot 1 is now %+v (%v), want its own pane %v", mine, err, opened.Ref)
 	}
@@ -151,7 +151,7 @@ func TestHerdrOldRecordsBelongToNobody(t *testing.T) {
 	ctx := context.Background()
 	playSession(t, 4201, "1700000200.000003")
 	sl := newSlots(b)
-	opened, err := sl.resolveHelper(ctx, 1, kindVisible)
+	opened, err := sl.resolveHelper(ctx, 1, kindUnstated)
 	if err != nil {
 		t.Fatalf("open slot 1: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestHerdrOldRecordsBelongToNobody(t *testing.T) {
 	if rec, ok := reg[opened.Ref]; !ok || rec.Slot != 1 || rec.Session != "" {
 		t.Errorf("the old record reads as %+v (present %v); it must still be slot 1, with no session", rec, ok)
 	}
-	again, err := sl.resolveHelper(ctx, 1, kindVisible)
+	again, err := sl.resolveHelper(ctx, 1, kindUnstated)
 	if err != nil || !again.Created || again.Ref == opened.Ref {
 		t.Errorf("slot 1 is now %+v (%v); it must be a new pane", again, err)
 	}
@@ -206,6 +206,29 @@ func TestCrashBeforeClaimIsSweepable(t *testing.T) {
 	}
 	if _, ok := recordFor(t, sl, self, pane); ok {
 		t.Errorf("the unclaimed pane is still there after close-pane all")
+	}
+
+	// The same holds for a window opened and stamped but never claimed.
+	win, err := sl.b.OpenWindow(ctx, sl.sessionIn(self), "agent:9")
+	if err != nil {
+		t.Fatalf("open a window: %v", err)
+	}
+	listed, err = sl.listSlots(ctx)
+	if err != nil {
+		t.Fatalf("list-slots: %v", err)
+	}
+	if len(listed) != 0 {
+		t.Errorf("list-slots shows %+v; a window with no slot number is no slot", listed)
+	}
+	closed, err = sl.closePanes(ctx, closeSelector{All: true})
+	if err != nil {
+		t.Fatalf("close-pane all: %v", err)
+	}
+	if len(closed) != 1 || closed[0].Slot != 0 || closed[0].Action != "killed" || closed[0].Detail == "" {
+		t.Errorf("close-pane all answered %+v, want one killed entry with slot 0 and a detail", closed)
+	}
+	if paneExists(t, win.target()) {
+		t.Errorf("the unclaimed window's pane is still there after close-pane all")
 	}
 }
 
@@ -448,7 +471,7 @@ func TestSessionRefusals(t *testing.T) {
 			sessionHook = tc.hook
 			t.Cleanup(func() { sessionHook = nil })
 			s := newSlots(sl.b)
-			_, err := s.resolveHelper(context.Background(), 1, kindVisible)
+			_, err := s.resolveHelper(context.Background(), 1, kindUnstated)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("a visible slot answered %v, want %q", err, tc.want)
 			}

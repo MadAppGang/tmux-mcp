@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -81,12 +82,34 @@ func slotProperty() mcp.ToolOption {
 // claim can conflict.
 func isolatedProperty() mcp.ToolOption {
 	return mcp.WithBoolean("isolated",
-		mcp.Description(`Open the pane where nobody can see it — on a private terminal server `+
-			`with no window, so nothing appears beside the user. Use it for work they should not `+
-			`have to watch. It needs a slot number, because a pane you cannot see has to be `+
-			`addressable later; every tool then reaches it by that number alone. Omit this `+
-			`argument to use whichever kind of pane the slot already holds, or to get a visible `+
-			`one when the slot is empty.`),
+		mcp.Description(`true opens the pane where nobody can see it — on a private terminal `+
+			`server with no window, so nothing appears beside the user. Use it for work they should `+
+			`not have to watch. It needs a slot number, because a pane you cannot see has to be `+
+			`addressable later; every tool then reaches it by that number alone. Omit it to use `+
+			`whichever kind of pane the slot already holds, or to get one beside the agent when the `+
+			`slot is empty.`),
+	)
+}
+
+// windowProperty is the single declaration of the window argument, shared by
+// the six creating tools, for the reasons isolatedProperty gives. Only true
+// states the kind; the description says what omitting it means.
+func windowProperty() mcp.ToolOption {
+	return mcp.WithBoolean("window",
+		mcp.Description(`true opens the slot in a window of its own: a new window in the user's `+
+			`terminal session, or a new tab under herdr, instead of beside the agent. The user's `+
+			`focus does not move. Needs a slot number. Omit it to use whichever kind of pane the `+
+			`slot already holds.`),
+	)
+}
+
+// labelProperty is open-pane's label argument.
+func labelProperty() mcp.ToolOption {
+	return mcp.WithString("label",
+		mcp.Description(`A short name shown with the slot number: in the window or tab name of a `+
+			`window slot (agent:2 · <label>), or in the pane title of a slot beside the agent. At `+
+			`most 40 characters, one line. On a slot that already exists it renames it. Not `+
+			`accepted for an isolated slot, which nobody sees.`),
 	)
 }
 
@@ -224,6 +247,7 @@ type paneTarget struct {
 	Created  bool
 	Owner    string
 	Isolated bool
+	Window   bool // a window slot: a window (herdr: a tab) of its own
 }
 
 // slotResolution is what a CREATING tool puts in its response.
@@ -348,6 +372,7 @@ type oneShotResult struct {
 type openedPane struct {
 	slotResolution
 	Isolated      bool   `json:"isolated"`
+	Window        bool   `json:"window"`
 	Layout        string `json:"layout"`
 	LayoutApplied bool   `json:"layoutApplied"`
 	LayoutDetail  string `json:"layoutDetail,omitempty"`
@@ -390,50 +415,89 @@ const isolatedNeedsSlotText = "isolated needs a slot number, because a pane you 
 const isolatedNotAcceptedText = "isolated is not accepted here; this tool only reads a slot " +
 	"that already exists"
 
-// parseKindArg reads the "isolated" argument into the tri-state the resolver
-// speaks. hasSlot decides whether the isolated form is even legal, so the two
+// windowNotAcceptedText is the reading tools' refusal for a window argument,
+// for the reason isolatedNotAcceptedText gives.
+const windowNotAcceptedText = "window is not accepted here; this tool only reads a slot " +
+	"that already exists"
+
+// windowNeedsSlotText is the refusal for window:true with no slot. A window
+// opened under no number is one no later call could name.
+const windowNeedsSlotText = "window needs a slot number, so the window can be addressed later"
+
+// bothKindsText is the refusal for isolated:true and window:true together.
+const bothKindsText = "isolated and window cannot both be true; a slot is one kind of pane"
+
+// boolArg reads an optional boolean argument. present is false when it is
+// absent or null. Some clients stringify every argument, so "true" and
+// "false" are accepted; anything else is refused, because rounding a value
+// the caller believes means something to false would answer a request it did
+// not make.
+func boolArg(req mcp.CallToolRequest, name string) (value, present bool, err error) {
+	raw, ok := req.GetArguments()[name]
+	if !ok || raw == nil {
+		return false, false, nil
+	}
+	if b, isBool := raw.(bool); isBool {
+		return b, true, nil
+	}
+	s, isString := raw.(string)
+	if !isString {
+		return false, false, fmt.Errorf("%s must be true or false, got %v", name, raw)
+	}
+	parsed, parseErr := strconv.ParseBool(strings.TrimSpace(s))
+	if parseErr != nil {
+		return false, false, fmt.Errorf("%s must be true or false, got %q", name, s)
+	}
+	return parsed, true, nil
+}
+
+// parseKindArg reads the isolated and window arguments into the kind the
+// resolver speaks. hasSlot decides whether a stated kind is even legal, so the
 // arguments are parsed together rather than independently.
+//
+// Only true states a kind: false and absent both mean "whichever kind the slot
+// holds". A reading tool refuses either argument whatever its value, because
+// it declares neither.
 //
 // ephemeral is true only for the one call shape that means "a pane for this
 // command and nothing else": execute-command, isolated, no slot. Every other
-// tool refuses that shape.
+// tool refuses that shape, and window:true has no ephemeral form at all.
 func parseKindArg(
 	req mcp.CallToolRequest, spec paneArgSpec, hasSlot bool,
 ) (kind kindRequest, ephemeral bool, err error) {
-	raw, present := req.GetArguments()["isolated"]
-	if !present || raw == nil {
+	if spec.NoCreate {
+		args := req.GetArguments()
+		if raw, ok := args["isolated"]; ok && raw != nil {
+			return kindUnstated, false, errors.New(isolatedNotAcceptedText)
+		}
+		if raw, ok := args["window"]; ok && raw != nil {
+			return kindUnstated, false, errors.New(windowNotAcceptedText)
+		}
 		return kindUnstated, false, nil
 	}
-	if spec.NoCreate {
-		return kindUnstated, false, errors.New(isolatedNotAcceptedText)
+	isolated, _, err := boolArg(req, "isolated")
+	if err != nil {
+		return kindUnstated, false, err
 	}
-	isolated, ok := raw.(bool)
-	if !ok {
-		// Some clients stringify every argument, and "true"/"false" are the only
-		// two spellings that can mean anything here. Anything else is a caller
-		// belief about this argument that is not true, and rounding it to false
-		// would hand back a visible pane to someone who asked for an invisible
-		// one — the exact failure the rejection exists to prevent.
-		s, isString := raw.(string)
-		if !isString {
-			return kindUnstated, false, fmt.Errorf("isolated must be true or false, got %v", raw)
-		}
-		parsed, parseErr := strconv.ParseBool(strings.TrimSpace(s))
-		if parseErr != nil {
-			return kindUnstated, false, fmt.Errorf("isolated must be true or false, got %q", s)
-		}
-		isolated = parsed
+	window, _, err := boolArg(req, "window")
+	if err != nil {
+		return kindUnstated, false, err
 	}
-	if !isolated {
-		return kindVisible, false, nil
-	}
-	if hasSlot {
+	switch {
+	case isolated && window:
+		return kindUnstated, false, errors.New(bothKindsText)
+	case window && !hasSlot:
+		return kindUnstated, false, errors.New(windowNeedsSlotText)
+	case window:
+		return kindWindow, false, nil
+	case isolated && hasSlot:
 		return kindIsolated, false, nil
-	}
-	if spec.AllowEphemeral {
+	case isolated && spec.AllowEphemeral:
 		return kindIsolated, true, nil
+	case isolated:
+		return kindUnstated, false, errors.New(isolatedNeedsSlotText)
 	}
-	return kindUnstated, false, errors.New(isolatedNeedsSlotText)
+	return kindUnstated, false, nil
 }
 
 // closeSlotProperty is close-pane's variant of the slot argument.
@@ -445,17 +509,17 @@ func parseKindArg(
 func closeSlotProperty() mcp.ToolOption {
 	return mcp.WithAny("slot",
 		jsonSchemaType("integer", "string"),
-		// "all" reaches both kinds, and saying so is not decoration: an agent
+		// "all" reaches every kind, and saying so is not decoration: an agent
 		// that reads "every helper pane in this window" reasonably concludes the
-		// invisible ones survive, and then leaves live shells behind on a server
-		// nobody can see. It also takes no isolated argument, deliberately —
-		// there is no version of "close everything" that should leave some of it
-		// open — and one sent anyway is REFUSED rather than ignored, which is the
-		// half that was missing: see parseCloseSlotArg.
+		// invisible ones and the window slots survive, and then leaves live
+		// shells behind. It also takes no isolated or window argument,
+		// deliberately — there is no version of "close everything" that should
+		// leave some of it open — and one sent anyway is REFUSED rather than
+		// ignored: see parseCloseSlotArg.
 		mcp.Description(`Which helper slot to close: 1 (the default), 2, 3, … or "all" to close `+
-			`every helper pane this server opened, visible and isolated alike. Panes the server `+
-			`created are killed; a pane the user opened is never killed — it is interrupted and `+
-			`released.`),
+			`every slot this agent session holds: beside the agent, in windows of their own, and `+
+			`isolated. Panes the server created are killed; a pane the user opened is never killed `+
+			`— it is interrupted and released.`),
 	)
 }
 
@@ -465,7 +529,12 @@ func closeSlotProperty() mcp.ToolOption {
 // that opened an invisible pane and wants it gone has to be told how, or it will
 // send the argument again in another shape.
 const closeKindNotAcceptedText = "isolated is not accepted here; close-pane closes whichever " +
-	"kind of pane the slot holds, and slot: \"all\" closes both kinds"
+	"kind of pane the slot holds, and slot: \"all\" closes every kind"
+
+// closeWindowNotAcceptedText is close-pane's refusal for a window argument,
+// for the reason closeKindNotAcceptedText gives.
+const closeWindowNotAcceptedText = "window is not accepted here; close-pane closes whichever " +
+	"kind of pane the slot holds, and slot: \"all\" closes every kind"
 
 // noPaneArgumentText is the refusal for a pane-selecting argument on the two
 // tools that select no pane.
@@ -484,7 +553,7 @@ const noPaneArgumentText = "%s is not accepted here; this tool takes no pane arg
 // this contract makes.
 func rejectPaneArgs(req mcp.CallToolRequest) error {
 	args := req.GetArguments()
-	for _, name := range []string{"slot", "isolated"} {
+	for _, name := range []string{"slot", "isolated", "window"} {
 		if _, ok := args[name]; ok {
 			return fmt.Errorf(noPaneArgumentText, name)
 		}
@@ -510,6 +579,9 @@ func rejectPaneArgs(req mcp.CallToolRequest) error {
 func parseCloseSlotArg(req mcp.CallToolRequest) (slot int, all bool, present bool, err error) {
 	if _, stated := req.GetArguments()["isolated"]; stated {
 		return 0, false, false, errors.New(closeKindNotAcceptedText)
+	}
+	if _, stated := req.GetArguments()["window"]; stated {
+		return 0, false, false, errors.New(closeWindowNotAcceptedText)
 	}
 	if raw, ok := req.GetArguments()["slot"]; ok {
 		if s, isString := raw.(string); isString && strings.EqualFold(strings.TrimSpace(s), "all") {
@@ -630,12 +702,13 @@ func parseLayoutArg(req mcp.CallToolRequest) (layoutRequest, error) {
 }
 
 // resolveSlotWithLayout is resolveSlot for open-pane: the same slot and kind
-// rules, plus the layout argument, and the layout outcome comes back with the
-// pane.
+// rules, plus the layout and label arguments, and the layout outcome comes
+// back with the pane.
 //
 // Every argument is checked before anything is resolved, so a refused call
-// creates nothing. isolated:true with a layout is refused here for that reason:
-// resolving first would open the invisible pane and then report an error about
+// creates nothing. A layout with window:true or isolated:true, a label with
+// isolated:true, and a label too long to show are refused here for that
+// reason: resolving first would open the pane and then report an error about
 // it.
 func (s *slots) resolveSlotWithLayout(
 	ctx context.Context, req mcp.CallToolRequest,
@@ -652,17 +725,53 @@ func (s *slots) resolveSlotWithLayout(
 	if err != nil {
 		return paneTarget{}, layoutOutcome{}, err
 	}
-	if kind == kindIsolated && layout != layoutUnstated {
-		return paneTarget{}, layoutOutcome{}, errors.New(layoutVisibleOnlyText)
+	if kind != kindUnstated && layout != layoutUnstated {
+		return paneTarget{}, layoutOutcome{}, errors.New(layoutBesideOnlyText)
+	}
+	label, err := parseLabelArg(req)
+	if err != nil {
+		return paneTarget{}, layoutOutcome{}, err
+	}
+	if kind == kindIsolated && label != "" {
+		return paneTarget{}, layoutOutcome{}, errors.New(labelVisibleOnlyText)
 	}
 	if !hasSlot {
 		slot = slotDefault
 	}
-	tgt, outcome, err := s.openSlot(ctx, slot, kind, layout, true)
+	tgt, outcome, err := s.openSlot(ctx, slot, kind, layout, true, label)
 	if err != nil {
 		return paneTarget{}, layoutOutcome{}, visibleError(err)
 	}
 	return tgt, outcome, nil
+}
+
+// labelMax is the longest label, in runes, after it is sanitised.
+const labelMax = 40
+
+// The label refusals.
+const (
+	labelTooLongText     = "label must be at most 40 characters"
+	labelVisibleOnlyText = "label applies to visible slots"
+)
+
+// parseLabelArg reads open-pane's label, sanitised the way every title is
+// (see titleText), and refuses one longer than labelMax once sanitised: a
+// label is the caller's own words, so it is refused rather than cut short.
+// An absent label, or one that sanitises to nothing, is "".
+func parseLabelArg(req mcp.CallToolRequest) (string, error) {
+	raw, present := req.GetArguments()["label"]
+	if !present || raw == nil {
+		return "", nil
+	}
+	v, ok := raw.(string)
+	if !ok {
+		return "", fmt.Errorf("label must be a string, got %v", raw)
+	}
+	label := titleText(v, 0)
+	if utf8.RuneCountInString(label) > labelMax {
+		return "", errors.New(labelTooLongText)
+	}
+	return label, nil
 }
 
 // lookupOnly answers a READING tool: it finds the pane occupying a slot and
@@ -689,5 +798,6 @@ func (s *slots) lookupOnly(ctx context.Context, slot int, kind kindRequest) (pan
 		Slot:     slot,
 		Owner:    holder.Record.Owner,
 		Isolated: holder.Isolated,
+		Window:   !holder.Isolated && holder.Record.Kind == paneWindow,
 	}, nil
 }

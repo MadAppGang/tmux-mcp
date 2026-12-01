@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -152,12 +153,25 @@ func TestHerdrClosingSolePaneOfTab(t *testing.T) {
 	for {
 		out, err := h.herdrRaw("tab", "get", created.Result.RootPane.TabID)
 		if err != nil && strings.Contains(string(out), "tab_not_found") {
-			return
+			break
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("the tab is still there after its only pane closed: %s (%v)", out, err)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+
+	// So closing a window slot is closing its pane: after close-pane no tab
+	// the server opened is left in the workspace.
+	w := &herdrWorld{h: h, c: h.mcpClient(t)}
+	before := w.windows(t)
+	win, _ := openWindowSlot(t, w, map[string]any{"slot": 2, "window": true})
+	w.c.callToolJSON(t, "close-pane", map[string]any{"slot": 2}, &[]map[string]any{})
+	if w.exists(t, win) {
+		t.Errorf("the window slot's tab %s is still there after close-pane", win)
+	}
+	if after := w.windows(t); !slices.Equal(after, before) {
+		t.Errorf("the workspace holds tabs %v after close-pane, want %v as before the window slot", after, before)
 	}
 }
 

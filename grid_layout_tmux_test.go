@@ -299,8 +299,8 @@ func TestGridTmuxIsolatedRefusal(t *testing.T) {
 					args["isolated"] = true
 				}
 				res := callTool(t, c, "open-pane", args)
-				if !res.IsError || res.text(t, "open-pane") != "layout applies to visible slots" {
-					t.Fatalf("isolated layout refusal=%+v, want exact visible-slots error", res)
+				if !res.IsError || res.text(t, "open-pane") != layoutBesideOnlyText {
+					t.Fatalf("isolated layout refusal=%+v, want exactly %q", res, layoutBesideOnlyText)
 				}
 				if after := gridTmuxRects(t, self); !reflect.DeepEqual(visible, after) {
 					t.Errorf("refused request changed visible panes: %v -> %v", visible, after)

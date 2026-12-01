@@ -643,8 +643,32 @@ func (t *tmuxClient) clearPaneRegistration(ctx context.Context, paneID string) e
 // paneID is the prefixed ID as responses report it; parseTarget routes it.
 func (t *tmuxClient) setPaneTitle(ctx context.Context, paneID, title string) error {
 	socket, bareID := parseTarget(paneID)
-	_, err := t.runWithSocket(ctx, socket, "select-pane", "-t", bareID, "-T", title)
+	_, err := t.runWithSocket(ctx, socket, "select-pane", "-t", bareID, "-T",
+		tmuxLiteral(tmuxVerbSelectPaneTitle, title))
 	return err
+}
+
+// tmuxVerb names a tmux command a title is handed to, because whether tmux
+// expands the title as a format is a property of the command.
+type tmuxVerb int
+
+const (
+	tmuxVerbNewWindow       tmuxVerb = iota // new-window -n
+	tmuxVerbRenameWindow                    // rename-window
+	tmuxVerbSelectPaneTitle                 // select-pane -T
+)
+
+// tmuxLiteral is the only way a title reaches tmux. new-window -n,
+// rename-window and select-pane -T all expand their argument as a format, so
+// a title holding #{pane_id} would show an id and one holding #(…) would run
+// a shell command. Each # is doubled, which a format expands back to one, so
+// the title is shown exactly as written. TestTitleIsLiteral pins all three.
+func tmuxLiteral(verb tmuxVerb, title string) string {
+	switch verb {
+	case tmuxVerbNewWindow, tmuxVerbRenameWindow, tmuxVerbSelectPaneTitle:
+		return strings.ReplaceAll(title, "#", "##")
+	}
+	return title
 }
 
 // SplitPane splits the given pane. direction is "horizontal" or "vertical".
@@ -1497,6 +1521,16 @@ type Backend interface {
 	// pane whose marks could not be written is closed and the error returned.
 	OpenBeside(ctx context.Context, place placement, s agentSession) (paneRef, error)
 
+	// OpenWindow opens a new window (herdr: a tab) beside the agent's own, in
+	// its session (herdr: its workspace), starting in this server's working
+	// directory and named title, without moving focus. title is plain text,
+	// which the adapter shows literally. Before returning it writes the
+	// witness, owner "agent", the session mark of s and kind "window", and no
+	// agent stamp, so a crash before the claim leaves a pane this session can
+	// sweep. A pane whose marks could not be written is closed and the error
+	// returned.
+	OpenWindow(ctx context.Context, s agentSession, title string) (paneRef, error)
+
 	// OpenIsolated creates a pane with no window, inside a namespace that
 	// belongs to this server. It writes no registry marks: Claim is the single
 	// mark writer, and a second writer is what made the previous design's write
@@ -1582,6 +1616,13 @@ type Backend interface {
 	// ---- UI ----
 
 	SetTitle(ctx context.Context, p paneRef, title string) error
+
+	// SetWindowTitle renames the window (herdr: the tab) holding p, but only
+	// while p is the only pane in it; otherwise it renames nothing and returns
+	// nil. A window the user split, or a pane moved into another window, is
+	// not the slot's to name. title is plain text, shown literally.
+	SetWindowTitle(ctx context.Context, p paneRef, title string) error
+
 	Notify(ctx context.Context, message string, d time.Duration) error
 
 	// ---- The agent grid ----
@@ -1650,6 +1691,11 @@ type tmuxBackend struct {
 	// an outer multiplexer — and on the instance herdr uses for isolated slots
 	// only. See detectBackend.
 	noWindow bool
+
+	// cwd is where a new window starts: this server's own working directory,
+	// which is the agent's. Without -c, tmux would start it in the directory
+	// the session was created in.
+	cwd string
 }
 
 // newTmuxBackend fixes the namespace and reclaims the orphans of servers that
@@ -1659,6 +1705,9 @@ type tmuxBackend struct {
 // while another resolution held the slot lock.
 func newTmuxBackend(c *tmuxClient) *tmuxBackend {
 	b := &tmuxBackend{c: c, nsKey: newNamespaceKey()}
+	if wd, err := os.Getwd(); err == nil {
+		b.cwd = wd
+	}
 	b.reapOrphanedNamespaces()
 	return b
 }
@@ -1741,6 +1790,51 @@ func (b *tmuxBackend) OpenBeside(ctx context.Context, place placement, s agentSe
 		return paneRef{}, err
 	}
 	return pane, nil
+}
+
+// OpenWindow inserts the window right after the agent's own (-a), without
+// selecting it (-d). new-window does not take a pane as its target, so the
+// agent's window is named by session id and window index, read from the agent
+// pane in the same breath. -n names the window and switches off
+// automatic-rename for it, so the name holds while a command runs there.
+func (b *tmuxBackend) OpenWindow(ctx context.Context, s agentSession, title string) (paneRef, error) {
+	if b.noWindow || s.pane.empty() {
+		return paneRef{}, errNoWindow
+	}
+	socket, agentID := parseTarget(s.pane.target())
+	where, err := b.c.runWithSocket(ctx, socket, "display-message", "-p", "-t", agentID,
+		"#{session_id}:#{window_index}")
+	if err != nil {
+		return paneRef{}, err
+	}
+	args := []string{"new-window", "-a", "-d", "-t", strings.TrimSpace(where),
+		"-n", tmuxLiteral(tmuxVerbNewWindow, title), "-P", "-F", "#{pane_id}"}
+	if b.cwd != "" {
+		args = append(args, "-c", b.cwd)
+	}
+	out, err := b.c.runWithSocket(ctx, socket, args...)
+	if err != nil {
+		return paneRef{}, err
+	}
+	id := strings.TrimSpace(out)
+	if !strings.HasPrefix(id, "%") {
+		// Scrubbed for the reason splitPaneLength gives.
+		return paneRef{}, fmt.Errorf("unexpected tmux output: %q", scrubIDs(out))
+	}
+	marks := paneMarks{owner: ownerAgent, session: s.mark(), kind: paneWindow}
+	if err := b.c.markPaneOwnedAs(ctx, socket, id, marks); err != nil {
+		// See OpenBeside: a pane with no session mark belongs to nobody. Killing
+		// its only pane closes the window too.
+		undoCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), partialMarkUndoTimeout)
+		defer cancel()
+		_ = b.c.KillPane(undoCtx, id)
+		return paneRef{}, err
+	}
+	prefix := ""
+	if socket != "" {
+		prefix = headlessPrefix
+	}
+	return newPaneRef(prefix + id), nil
 }
 
 // OpenIsolated names the session after the namespace and a fresh uuid, so two
@@ -1896,6 +1990,24 @@ func (b *tmuxBackend) Bell(ctx context.Context, p paneRef) (bool, error) {
 
 func (b *tmuxBackend) SetTitle(ctx context.Context, p paneRef, title string) error {
 	return b.c.setPaneTitle(ctx, p.target(), title)
+}
+
+// SetWindowTitle counts the panes in p's window and renames the window only
+// when p is the one pane there. The count and the rename are two commands, so
+// a split the user makes between them is renamed over; the next rename skips
+// it.
+func (b *tmuxBackend) SetWindowTitle(ctx context.Context, p paneRef, title string) error {
+	socket, bareID := parseTarget(p.target())
+	out, err := b.c.runWithSocket(ctx, socket, "list-panes", "-t", bareID, "-F", "#{pane_id}")
+	if err != nil {
+		return err
+	}
+	if ids := strings.Fields(out); len(ids) != 1 || ids[0] != bareID {
+		return nil
+	}
+	_, err = b.c.runWithSocket(ctx, socket, "rename-window", "-t", bareID,
+		tmuxLiteral(tmuxVerbRenameWindow, title))
+	return err
 }
 
 func (b *tmuxBackend) Notify(ctx context.Context, message string, d time.Duration) error {

@@ -301,7 +301,7 @@ func TestKindIsFixed(t *testing.T) {
 	if !res.IsError {
 		t.Fatalf("open-pane({slot:3, isolated:true}) succeeded on a visible slot 3: %v", res)
 	}
-	if got, want := res.text(t, "open-pane"), fmt.Sprintf(kindIsVisibleText, 3); got != want {
+	if got, want := res.text(t, "open-pane"), fmt.Sprintf(kindIsBesideText, 3); got != want {
 		t.Errorf("the refusal reads %q, want exactly %q", got, want)
 	}
 
@@ -309,14 +309,13 @@ func TestKindIsFixed(t *testing.T) {
 	if !isolated.Isolated || !isolated.created() {
 		t.Fatalf("the fixture did not open an isolated slot 4: %+v", isolated)
 	}
-	// EXPLICIT false, not omission. This is the mirror the tri-state exists for:
-	// omitting the argument here has to succeed, and sending false has to fail.
-	res = callTool(t, c, "open-pane", map[string]any{"slot": 4, "isolated": false})
-	if !res.IsError {
-		t.Fatalf("open-pane({slot:4, isolated:false}) succeeded on an isolated slot 4: %v", res)
-	}
-	if got, want := res.text(t, "open-pane"), fmt.Sprintf(kindIsIsolatedText, 4); got != want {
-		t.Errorf("the refusal reads %q, want exactly %q", got, want)
+	// Only true states a kind. An explicit false is the slot addressed by its
+	// number, exactly as omission is, so a caller echoing isolated:false back
+	// reaches the isolated pane it already has.
+	falseKind := openedSlot(t, c, map[string]any{"slot": 4, "isolated": false})
+	if falseKind.created() || !falseKind.Isolated {
+		t.Errorf("open-pane({slot:4, isolated:false}) reported %+v, want the existing isolated pane "+
+			"with created:false", falseKind)
 	}
 
 	// The control, on both kinds.
@@ -641,7 +640,7 @@ func TestIsolatedNeverAdopts(t *testing.T) {
 	markSessionPane(t, ours, sl.session.mark())
 	waitForClientPaneIdle(t, sl.b, newPaneRef(ours))
 
-	visible, err := sl.resolveHelper(ctx, 8, kindVisible)
+	visible, err := sl.resolveHelper(ctx, 8, kindUnstated)
 	if err != nil {
 		t.Fatalf("resolve visible slot 8: %v", err)
 	}
@@ -728,7 +727,7 @@ func TestVisibleDuplicateLoserSurvives(t *testing.T) {
 		winner, loser = second, first
 	}
 
-	tgt, err := sl.resolveHelper(ctx, 5, kindVisible)
+	tgt, err := sl.resolveHelper(ctx, 5, kindUnstated)
 	if err != nil {
 		t.Fatalf("resolve visible slot 5: %v", err)
 	}
