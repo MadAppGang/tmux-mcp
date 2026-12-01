@@ -400,7 +400,7 @@ func (s *slots) startCommand(ctx context.Context, tgt paneTarget, command string
 	if shell := s.wrapperFor(ctx, tgt.Ref); shell != "" {
 		if run, err := prepareRun(shell, command); err == nil {
 			rec := s.runs.install(tgt.Slot, run.dir)
-			if err := s.sendValidated(ctx, tgt.Ref, run.typed, true, true); err != nil {
+			if _, err := s.sendValidated(ctx, tgt.Ref, run.typed, true, true); err != nil {
 				s.runs.dropIf(tgt.Slot, rec)
 				return nil, err
 			}
@@ -408,7 +408,7 @@ func (s *slots) startCommand(ctx context.Context, tgt paneTarget, command string
 		}
 	}
 	s.runs.drop(tgt.Slot)
-	if err := s.sendValidated(ctx, tgt.Ref, command, true, true); err != nil {
+	if _, err := s.sendValidated(ctx, tgt.Ref, command, true, true); err != nil {
 		return nil, err
 	}
 	return []string{command}, nil

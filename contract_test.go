@@ -1035,6 +1035,68 @@ func TestPaneArgumentsAreRefusedWhereThereIsNoPane(t *testing.T) {
 	}
 }
 
+// TestSendKeysContract: send-keys answers submit on every call, its
+// description says what the values mean, and no error text left in the server
+// claims that a submitted line was not run.
+func TestSendKeysContract(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires tmux")
+	}
+	c, _ := agentPaneFixture(t)
+
+	raw := c.call(t, "tools/list", map[string]any{})
+	var list struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	described := false
+	for _, tool := range list.Tools {
+		if tool.Name != "send-keys" {
+			continue
+		}
+		described = true
+		for _, want := range []string{"submit", `"none"`, `"sent"`, `"confirmed"`, `"unconfirmed"`, "capture-pane"} {
+			if !strings.Contains(tool.Description, want) {
+				t.Errorf("send-keys' description lacks %s:\n%s", want, tool.Description)
+			}
+		}
+	}
+	if !described {
+		t.Fatal("tools/list has no send-keys")
+	}
+
+	for _, args := range []map[string]any{
+		{"keys": "echo contract-probe"},
+		{"keys": "", "enter": true},
+		{"keys": "C-c", "literal": false, "enter": true},
+	} {
+		res := callTool(t, c, "send-keys", args)
+		if res.IsError {
+			t.Fatalf("send-keys %v failed: %s", args, res.text(t, "send-keys"))
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(res.text(t, "send-keys")), &out); err != nil {
+			t.Fatalf("send-keys %v answered %q: %v", args, res.text(t, "send-keys"), err)
+		}
+		switch out["submit"] {
+		case submitNone, submitSent, submitConfirmed, submitUnconfirmed:
+		default:
+			t.Errorf("send-keys %v answered submit %v, want one of none, sent, confirmed, unconfirmed", args, out["submit"])
+		}
+	}
+
+	for _, err := range []error{errShellNotReady, errInputNotTaken, errInputUnconfirmed} {
+		if strings.Contains(err.Error(), "line it holds was not run") || strings.Contains(err.Error(), "Enter key") {
+			t.Errorf("an input error still claims a submitted line was not run: %q", err)
+		}
+	}
+}
+
 // startAndWatchExitSentence is the sentence start-and-watch's description
 // carries about what exitStatus and exitCode describe.
 const startAndWatchExitSentence = "exitStatus and exitCode describe the command that the latest " +

@@ -93,6 +93,12 @@ type slotListing struct {
 	IsAlive       bool   `json:"isAlive"`
 }
 
+// sentKeys is send-keys' response: the slot, and what became of the Enter.
+type sentKeys struct {
+	slotResolution
+	Submit string `json:"submit"` // "none" | "sent" | "confirmed" | "unconfirmed"
+}
+
 // watchResultToToolResult serialises a WatchResult into a CallToolResult.
 func watchResultToToolResult(r *WatchResult) (*mcp.CallToolResult, error) {
 	data, err := json.MarshalIndent(r, "", "  ")
@@ -109,15 +115,21 @@ func registerSendKeys(s *server.MCPServer, sl *slots) {
 		// The pane comes from this server, never from the user: a shell the user
 		// opened is never taken over, however idle it looks. A pane this call
 		// opens is not typed into until its shell is reading; literal text typed
-		// at a line editor is checked, and the call fails rather than reporting
-		// success for text the shell did not take. Named keys, and anything sent
-		// to a busy pane, go straight through — see sendValidated.
+		// at a line editor is checked, and the call fails only for a line it can
+		// prove was never read. Named keys, and anything sent to a busy pane, go
+		// straight through — see sendValidated.
 		mcp.WithDescription("Send keystrokes to a helper pane. By default the input is literal "+
 			"text. The pane is helper slot 1 unless you name another one — it is CREATED beside "+
 			"the agent if it does not exist yet, and it is never the agent's own pane or one the "+
 			"user opened. A new pane is not typed into until its shell is ready, and text "+
-			"typed at a shell prompt is checked: the call fails if the shell did not take it. "+
-			"Key names (literal: false) are always sent at once, so C-c reaches a busy pane."),
+			"typed at a shell prompt is checked: the call fails only when the shell provably "+
+			"never read a line sent without Enter. Key names (literal: false) are always sent "+
+			"at once, so C-c reaches a busy pane. The result's submit says what became of the "+
+			"Enter: \"none\" when enter was false; \"sent\" when the keys went to something other "+
+			"than the pane's shell at its prompt (a REPL, a TUI, ssh, a busy shell) or were key "+
+			"names; \"confirmed\" when the shell showed it accepted the line; \"unconfirmed\" when "+
+			"it showed nothing either way. unconfirmed is not an error and the line may have run: "+
+			"read the slot with capture-pane before sending it again."),
 		mcp.WithString("keys",
 			mcp.Required(),
 			mcp.Description("Keys to send"),
@@ -147,11 +159,19 @@ func registerSendKeys(s *server.MCPServer, sl *slots) {
 		}
 		literal := req.GetBool("literal", true)
 		enter := req.GetBool("enter", false)
-		if err := sl.sendValidated(ctx, tgt.Ref, keys, literal, enter); err != nil {
+		submit, err := sl.sendValidated(ctx, tgt.Ref, keys, literal, enter)
+		if err != nil {
 			return mcp.NewToolResultErrorFromErr("failed to send keys",
 				fmt.Errorf("slot %d: %w", tgt.Slot, err)), nil
 		}
-		return jsonResult(slotResolution{Slot: tgt.Slot, Created: creating(tgt.Created)})
+		res, err := jsonResult(sentKeys{
+			slotResolution: slotResolution{Slot: tgt.Slot, Created: creating(tgt.Created)},
+			Submit:         submit,
+		})
+		if err == nil && res != nil && !res.IsError && submit == submitUnconfirmed {
+			res.Content = append(res.Content, mcp.NewTextContent(unconfirmedSubmitNote))
+		}
+		return res, err
 	})
 }
 
@@ -216,7 +236,7 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 
 		// Send the input with Enter. Into a running REPL this passes straight
 		// through; into a shell it is validated like any other typed line.
-		if err := sl.sendValidated(ctx, pane, input, true, true); err != nil {
+		if _, err := sl.sendValidated(ctx, pane, input, true, true); err != nil {
 			return mcp.NewToolResultErrorFromErr("failed to send input",
 				fmt.Errorf("slot %d: %w", tgt.Slot, err)), nil
 		}
@@ -608,7 +628,7 @@ func registerWriteToDisplay(s *server.MCPServer, sl *slots) {
 			}
 		}
 
-		if err := sl.sendValidated(ctx, tgt.Ref, text, true, false); err != nil {
+		if _, err := sl.sendValidated(ctx, tgt.Ref, text, true, false); err != nil {
 			return mcp.NewToolResultErrorFromErr("failed to write to display",
 				fmt.Errorf("slot %d: %w", tgt.Slot, err)), nil
 		}

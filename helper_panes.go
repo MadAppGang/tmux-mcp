@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1026,7 +1027,7 @@ func (s *slots) resetReclaimed(ctx context.Context, pane paneRef) error {
 	if s.cwd == "" {
 		return nil
 	}
-	if err := s.sendValidated(ctx, pane, "cd -- "+shellQuote(s.cwd), true, true); err != nil {
+	if _, err := s.sendValidated(ctx, pane, "cd -- "+shellQuote(s.cwd), true, true); err != nil {
 		return err
 	}
 	return s.clearForDisplay(ctx, paneTarget{Ref: pane, Owner: ownerAgent})
@@ -1839,8 +1840,43 @@ var (
 		"so they were not run; nothing was submitted")
 	errInputUnconfirmed = errors.New("could not confirm the shell read the input; " +
 		"look at the pane before sending it again")
-	errEnterNotTaken = errors.New("the shell did not read the Enter key, so the line it holds was not run")
 )
+
+// What sendValidated reports about the Enter it was asked for. send-keys
+// returns it as "submit".
+const (
+	// submitNone: no Enter was asked for.
+	submitNone = "none"
+	// submitSent: the keys went to something other than the pane's own shell
+	// at rest — a REPL, a TUI, ssh, a busy shell — or were key names, so there
+	// is no line to check.
+	submitSent = "sent"
+	// submitConfirmed: the shell showed that it accepted the line.
+	submitConfirmed = "confirmed"
+	// submitUnconfirmed: Enter reached the pane, and nothing showed whether the
+	// shell accepted the line. It is not a failure: the line may have run.
+	submitUnconfirmed = "unconfirmed"
+)
+
+// unconfirmedSubmitNote rides beside an unconfirmed submit. It must not invite
+// a second send, because the first one may have run.
+const unconfirmedSubmitNote = "The Enter key was sent, but the server could not confirm the shell " +
+	"accepted the line, so it may or may not have run. Read the slot with capture-pane before " +
+	"sending anything else; sending the line again may run it twice."
+
+// submitEvidenceTimeout is how long the screen and the foreground are watched
+// after Enter for a sign that the line was accepted, and submitPollInterval is
+// how often they are read.
+const (
+	submitEvidenceTimeout = 2 * time.Second
+	submitPollInterval    = 50 * time.Millisecond
+)
+
+// continuationPrompt matches the row a shell draws when the line it was given
+// is incomplete: bash's and sh's PS2 ("> "), and zsh's PS2 forms ("dquote> ",
+// "for> " and the rest). A cursor on such a row is not a submitted line.
+var continuationPrompt = regexp.MustCompile(
+	`^\s*(\S*>|quote>|dquote>|bquote>|heredoc>|cmdsubst>|for>|while>|if>|then>|else>)\s*$`)
 
 // paneIsReadyShell reports whether a shell is at a prompt whose line editor is
 // reading: the shell in the foreground (paneIsIdleShell), its tty in
@@ -2060,58 +2096,218 @@ func (s *slots) atLineEditor(ctx context.Context, pane paneRef) bool {
 	return true
 }
 
-// sendValidated types into a pane and, when a line editor is reading there,
-// makes sure it took what was typed.
+// sendValidated types into a pane and, when the pane's own shell is at rest
+// there, checks what became of what it typed. It returns what is known about
+// the Enter, one of the submit values.
 //
 // It is the one path every keystroke-delivering tool uses for its payload. It
 // does not wait for a prompt: a pane this call opened or reclaimed has already
 // been waited for during resolution, and a send into an existing slot is meant
 // for whatever owns its tty now — a REPL, an editor, a builtin loop the agent
 // wants to interrupt, a `read` waiting for an answer. Those keys pass straight
-// through, as they always have.
+// through, as they always have, and an Enter among them is "sent".
 //
-// The checks apply only where they mean something, which is a literal payload
-// typed at a line editor:
+// The checks apply where they mean something: a literal payload, with the
+// pane's own shell in the foreground and not busy, on two samples in a row.
+// A tty probe that cannot answer does not skip them; it only skips the step
+// that needs the probe.
 //
-//  1. Send the text WITHOUT Enter and wait until the queue is empty with the
-//     editor still reading: the evidence it took the bytes into its buffer.
-//     A single line still queued when the budget runs out has not run, because
-//     Enter was never sent, and the call says so. A payload with a line break
-//     in it may have run its first line, so the most that can be said is that
-//     reading it could not be confirmed.
-//  2. Send Enter on its own and wait until it is no longer queued. A CR the
-//     editor consumed is accept-line; one left in the queue is a line that did
-//     not run.
+//  1. The text, sent WITHOUT Enter. At a line editor the probe can read, the
+//     call waits until the queue is empty with the editor still reading: the
+//     evidence it took the bytes into its buffer. A single line still queued
+//     when the budget runs out has not run, because Enter was never sent, and
+//     the call says so (errInputNotTaken). A payload with a line break in it
+//     may have run its first line, so the most that can be said is that
+//     reading it could not be confirmed. Without the probe, or at a shell
+//     that reads in canonical mode, nothing can prove the text was not read,
+//     so it is sent unchecked and never reported as not run.
+//  2. The row the cursor is on, read after the text and just before Enter.
+//     A long input line has wrapped by then, so the row is the line's last.
+//  3. Enter on its own, then watching for evidence the shell accepted the
+//     line; see awaitSubmitted. Evidence gives "confirmed". Its absence gives
+//     "unconfirmed", which is a success: the line may well have run, and
+//     nothing here can prove it did not.
 //
 // A key sent with literal:false — C-c, Escape, Enter, any key name — is never
 // checked as text. It is not text: it is an action for whatever reads the tty,
 // and the state it leaves the shell in says nothing about whether it arrived.
-func (s *slots) sendValidated(ctx context.Context, pane paneRef, text string, literal, enter bool) error {
-	if !literal || !ttyProbeSupported || !s.atLineEditor(ctx, pane) {
-		return s.b.SendKeys(ctx, pane, text, literal, enter)
+func (s *slots) sendValidated(ctx context.Context, pane paneRef, text string, literal, enter bool) (string, error) {
+	editing, atRest := false, false
+	if literal {
+		editing, atRest = s.shellAtRest(ctx, pane)
+	}
+	if !atRest {
+		if err := s.b.SendKeys(ctx, pane, text, literal, enter); err != nil {
+			return "", err
+		}
+		if !enter {
+			return submitNone, nil
+		}
+		return submitSent, nil
 	}
 	if text != "" {
-		multiLine := strings.ContainsAny(text, "\r\n")
-		if err := s.b.SendKeys(ctx, pane, text, literal, false); err != nil {
-			return err
+		if err := s.b.SendKeys(ctx, pane, text, true, false); err != nil {
+			return "", err
 		}
-		if !s.awaitConsumed(ctx, pane, !multiLine) {
-			if multiLine {
-				return errInputUnconfirmed
+		if editing {
+			multiLine := strings.ContainsAny(text, "\r\n")
+			if !s.awaitConsumed(ctx, pane, !multiLine) {
+				if multiLine {
+					return "", errInputUnconfirmed
+				}
+				return "", errInputNotTaken
 			}
-			return errInputNotTaken
 		}
 	}
 	if !enter {
-		return nil
+		return submitNone, nil
 	}
+	before, haveBefore := s.cursorView(ctx, pane)
 	if err := s.b.SendKeys(ctx, pane, "Enter", false, false); err != nil {
-		return err
+		return "", err
 	}
-	if !s.awaitConsumed(ctx, pane, false) {
-		return errEnterNotTaken
+	if s.awaitSubmitted(ctx, pane, before, haveBefore) {
+		return submitConfirmed, nil
 	}
-	return nil
+	return submitUnconfirmed, nil
+}
+
+// shellAtRest reports whether the pane's own shell is in the foreground and
+// not busy, on readyStreak samples in a row, and whether a line editor the
+// probe can read was reading on every one of them.
+//
+// Busy is the probe's positive answer that the shell is doing something other
+// than waiting for a line: input already queued, or a shell with its editor on
+// that is out of the editor (sourcing a file, running a builtin loop, inside
+// `read`). A probe that cannot answer is not busy: the foreground is still
+// known, and the checks that need no probe still apply.
+func (s *slots) shellAtRest(ctx context.Context, pane paneRef) (editing, atRest bool) {
+	editing = true
+	for i := 0; i < readyStreak; i++ {
+		if i > 0 && !sleepCtx(ctx, readyPollInterval) {
+			return false, false
+		}
+		state, err := s.b.Foreground(ctx, pane)
+		if err != nil || !paneIsIdleShell(state) {
+			return false, false
+		}
+		reading := readPrompt(state)
+		if reading == promptNotYet {
+			return false, false
+		}
+		editing = editing && reading == promptEditing
+	}
+	return editing, true
+}
+
+// screenView is the visible screen, one entry per row with trailing blanks
+// removed, and the row standing for the cursor.
+type screenView struct {
+	rows []string
+	row  int
+}
+
+// line is the text of the cursor's row; a row below the last printed one is
+// empty.
+func (v screenView) line() string {
+	if v.row >= 0 && v.row < len(v.rows) {
+		return v.rows[v.row]
+	}
+	return ""
+}
+
+// above counts the rows above the cursor's row whose text is line.
+func (v screenView) above(line string) int {
+	n := 0
+	for i := 0; i < v.row && i < len(v.rows); i++ {
+		if v.rows[i] == line {
+			n++
+		}
+	}
+	return n
+}
+
+// cursorView reads the visible screen and the cursor's row. On a backend that
+// reports no cursor (herdr), the last row with anything on it stands in for
+// the cursor's row: at a shell prompt that is the row being typed on.
+func (s *slots) cursorView(ctx context.Context, pane paneRef) (screenView, bool) {
+	row, known, err := s.b.Cursor(ctx, pane)
+	if err != nil {
+		return screenView{}, false
+	}
+	text, err := s.b.Capture(ctx, pane, 0, false)
+	if err != nil {
+		return screenView{}, false
+	}
+	v := screenView{rows: strings.Split(text, "\n"), row: row}
+	for i, r := range v.rows {
+		v.rows[i] = strings.TrimRight(r, " \t")
+	}
+	if !known {
+		v.row = -1
+		for i := len(v.rows) - 1; i >= 0; i-- {
+			if v.rows[i] != "" {
+				v.row = i
+				break
+			}
+		}
+		if v.row < 0 {
+			return screenView{}, false
+		}
+	}
+	return v, true
+}
+
+// awaitSubmitted polls after Enter, every submitPollInterval for up to
+// submitEvidenceTimeout, for evidence that the shell accepted the line. Either
+// of two things is evidence:
+//
+//	(a) the foreground left the shell at any sample: the line started a
+//	    program, or the shell itself exited;
+//	(b) the line the cursor was on before Enter is now on a row above the
+//	    cursor's row, more often than it was before Enter, the cursor's row is
+//	    not a continuation prompt, and, when the probe answers, nothing typed
+//	    is left unread on the tty.
+//
+// (b) holds on a fresh pane, where the cursor moves down below the line, and
+// on a full one, where Enter scrolls the screen: the cursor stays on the last
+// row and the line moves up. Counting the copies above the cursor, rather than
+// asking whether there is one, keeps an identical earlier line from standing
+// in for the one just submitted.
+//
+// What (b) can and cannot prove:
+//
+//   - A redraw on the same row — a prompt clock, a theme repaint — leaves the
+//     line where it was, so it is not evidence. Neither is an empty input
+//     queue on its own.
+//   - A continuation prompt means the shell holds an incomplete line, so it is
+//     not evidence, and the call answers unconfirmed.
+//   - Output that pushes the line up without the shell accepting it — a
+//     background job printing just after Enter — reads as accepted. That is
+//     the one case where (b) errs, and it errs towards confirmed.
+func (s *slots) awaitSubmitted(ctx context.Context, pane paneRef, before screenView, haveBefore bool) bool {
+	lineBefore := before.line()
+	useScreen := haveBefore && lineBefore != ""
+	copiesBefore := before.above(lineBefore)
+	deadline := time.Now().Add(submitEvidenceTimeout)
+	for {
+		if !sleepCtx(ctx, submitPollInterval) {
+			return false
+		}
+		state, err := s.b.Foreground(ctx, pane)
+		if shellGone(state, err) || (err == nil && !paneIsIdleShell(state)) {
+			return true
+		}
+		if useScreen && err == nil && (!state.InputKnown || state.PendingInput == 0) {
+			if v, ok := s.cursorView(ctx, pane); ok && !continuationPrompt.MatchString(v.line()) &&
+				v.above(lineBefore) > copiesBefore {
+				return true
+			}
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+	}
 }
 
 // awaitConsumed polls until nothing typed is left unread on the pane's tty.
@@ -2201,7 +2397,9 @@ func (s *slots) execInPane(ctx context.Context, pane paneRef, command string) (*
 	}
 	shell := wrapperShell(s.paneShell(ctx, pane), s.shell)
 	wrapped := wrapCommand(shell, command, startFile, outFile, statusFile, exitFile)
-	if err := s.sendValidated(ctx, pane, wrapped, true, true); err != nil {
+	// An unconfirmed submit is not an error here: the start marker below is
+	// what tells a command that began from one that did not.
+	if _, err := s.sendValidated(ctx, pane, wrapped, true, true); err != nil {
 		return nil, fmt.Errorf("send command: %w", err)
 	}
 

@@ -856,6 +856,21 @@ func (t *tmuxClient) CapturePaneRaw(ctx context.Context, paneID string) (string,
 	return t.runWithSocket(ctx, socket, args...)
 }
 
+// cursorRow is the row of the pane's cursor, from the top of the visible
+// screen.
+func (t *tmuxClient) cursorRow(ctx context.Context, paneID string) (int, error) {
+	socket, bareID := parseTarget(paneID)
+	out, err := t.runWithSocket(ctx, socket, "display-message", "-p", "-t", bareID, "#{cursor_y}")
+	if err != nil {
+		return 0, err
+	}
+	row, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil {
+		return 0, fmt.Errorf("unexpected cursor row %q", scrubIDs(out))
+	}
+	return row, nil
+}
+
 // GetPaneDimensions queries a pane's current width and height.
 func (t *tmuxClient) GetPaneDimensions(ctx context.Context, paneID string) (cols, rows int, err error) {
 	socket, bareID := parseTarget(paneID)
@@ -1608,6 +1623,12 @@ type Backend interface {
 	Capture(ctx context.Context, p paneRef, lines int, colors bool) (string, error)
 	Screen(ctx context.Context, p paneRef) (screen, error)
 
+	// Cursor is the row the pane's cursor is on, counted from the top of the
+	// visible screen, so it indexes the lines of Capture(p, 0). known is false
+	// when the backend does not report a cursor at all (herdr); the caller then
+	// has to judge from the screen alone.
+	Cursor(ctx context.Context, p paneRef) (row int, known bool, err error)
+
 	// Foreground is the OS-level state of the pane's process, including the
 	// tty facts the readiness gate reads (InputKnown, LineEditing,
 	// PendingInput). It returns errPaneGone for a pane that no longer exists.
@@ -1982,6 +2003,11 @@ func (b *tmuxBackend) Capture(ctx context.Context, p paneRef, lines int, colors 
 
 func (b *tmuxBackend) Screen(ctx context.Context, p paneRef) (screen, error) {
 	return b.c.Screen(ctx, p.target())
+}
+
+func (b *tmuxBackend) Cursor(ctx context.Context, p paneRef) (int, bool, error) {
+	row, err := b.c.cursorRow(ctx, p.target())
+	return row, err == nil, err
 }
 
 func (b *tmuxBackend) Foreground(ctx context.Context, p paneRef) (*PaneState, error) {

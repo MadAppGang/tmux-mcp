@@ -503,6 +503,9 @@ func TestWindowSlotEveryToolWorks(t *testing.T) {
 		if sent["created"] != true || len(w.windows(t)) != len(before)+1 {
 			t.Fatalf("send-keys {window:true} answered %v and did not open one window", sent)
 		}
+		if sent["submit"] != submitConfirmed {
+			t.Errorf("send-keys {window:true} with Enter answered submit %v, want %q", sent["submit"], submitConfirmed)
+		}
 
 		if out := ok("execute-command", map[string]any{"slot": 2, "command": fmt.Sprintf("echo EC-%d", n)}); !strings.Contains(out, fmt.Sprintf("EC-%d", n)) {
 			t.Errorf("execute-command answered %s", out)

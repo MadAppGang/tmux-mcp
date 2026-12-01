@@ -344,7 +344,7 @@ func TestSendValidatedNeedsTwoReadySamples(t *testing.T) {
 	}
 	pane := &scriptedPane{states: []PaneState{readyState(), busyState()}}
 	sl := newSlots(pane)
-	if err := sl.sendValidated(context.Background(), newPaneRef("%1"), "ls", true, true); err != nil {
+	if _, err := sl.sendValidated(context.Background(), newPaneRef("%1"), "ls", true, true); err != nil {
 		t.Fatalf("sendValidated: %v", err)
 	}
 	if want := []string{"ls+enter"}; strings.Join(pane.sends, "|") != strings.Join(want, "|") {
@@ -362,7 +362,7 @@ func TestNamedKeysAreNeverValidated(t *testing.T) {
 		pane := &scriptedPane{states: []PaneState{st}}
 		sl := newSlots(pane)
 		started := time.Now()
-		if err := sl.sendValidated(context.Background(), newPaneRef("%1"), "C-c", false, false); err != nil {
+		if _, err := sl.sendValidated(context.Background(), newPaneRef("%1"), "C-c", false, false); err != nil {
 			t.Fatalf("sendValidated(C-c): %v", err)
 		}
 		if took := time.Since(started); took > time.Second {

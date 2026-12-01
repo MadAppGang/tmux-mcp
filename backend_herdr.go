@@ -842,6 +842,16 @@ func (b *herdrBackend) Screen(ctx context.Context, p paneRef) (screen, error) {
 	return screen{ANSI: strings.TrimRight(string(out), "\n"), Cols: cols, Rows: rows}, nil
 }
 
+// Cursor reports no cursor for a herdr pane: herdr exposes none, in no read
+// source and not in the layout. An isolated slot is a tmux pane and answers as
+// one.
+func (b *herdrBackend) Cursor(ctx context.Context, p paneRef) (int, bool, error) {
+	if isolatedRef(p) {
+		return b.iso.Cursor(ctx, p)
+	}
+	return 0, false, nil
+}
+
 // Foreground asks herdr for the pane's shell pid, and the OS for everything
 // else: the foreground process group, liveness, and the tty's input state.
 func (b *herdrBackend) Foreground(ctx context.Context, p paneRef) (*PaneState, error) {
