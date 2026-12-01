@@ -108,21 +108,22 @@ call.
 |---|---|
 | omitted | Slot 1 — the default helper pane |
 | `2`, `3`, … | A second, third, … helper pane, for running things side by side |
-| `"all"` | `close-pane` only: close every helper pane this server opened |
+| `"all"` | `close-pane` only: close every slot this agent session holds, of every kind |
 
 Slots are plain numbers you choose. There is no "allocate me a free one" form: a caller
 that needs more than one pane already knows how many, and picking the numbers itself is
 what lets it address the same pane again on the next call.
 
-Four properties are worth knowing.
+These rules hold for every slot.
 
 - **The same slot is the same pane, every time.** A dev server started in slot 2 is still
   running in slot 2 on the next call. That is what makes a bare number sufficient.
 - **A slot is never the agent's own pane, and never one the user opened.** Resolution
-  reuses the pane already in the slot, reclaims an idle pane this server made earlier
-  that holds no slot, or creates a new one. A pane counts as the server's only when it
-  carries the server's marks; a shell the user opened carries none, so it is never taken,
-  however idle it looks. A reclaimed pane must be an idle shell at its prompt, owned by
+  reuses the pane already in the slot, reclaims an idle pane this agent session opened
+  earlier that holds no slot, or creates a new one. A pane counts as the session's only
+  when it carries the server's marks with this session's name in them. A shell the user
+  opened carries none, so it is never taken, however idle it looks; nor is a pane another
+  session left behind ([Slot ownership](#slot-ownership-each-agent-session-has-its-own-slots)). A reclaimed pane must be an idle shell at its prompt, owned by
   the same user, with nothing waiting in its input — a TUI, a running command or a shell
   still starting up is never taken. The server has to see the shell reading, so a shell
   that reads its prompt in canonical mode (`dash`, `bash --noediting`) is never reclaimed
@@ -167,9 +168,46 @@ Four properties are worth knowing.
   window to answer a question about a pane that did not exist. They carry no `created`
   field, because nothing they do can create.
 
+### Three kinds of slot
+
+Every slot is one of three kinds. The kind is chosen when the slot opens and never
+changes, even if the user moves the pane somewhere else.
+
+| Kind | How to ask | Where it opens | Slot number |
+|---|---|---|---|
+| Beside the agent | omit `isolated` and `window` | In the agent's own window, by the placement table below | optional; defaults to 1 |
+| Window | `window: true` | A new tmux window in the agent's session, or a new herdr tab in the agent's workspace | required |
+| Isolated | `isolated: true` | A private tmux server with no window; nobody sees it | required, except the one-shot `execute-command` form |
+
+The six tools that can open a pane take both arguments. Only `true` states a kind:
+`false` and an absent argument both mean "whichever kind this slot already is, and
+beside the agent when the slot is empty". Every later call reaches the slot by its number
+alone, whatever its kind. The three kinds share one set of slot numbers, so slot 2 cannot
+be a window and an isolated pane at once.
+
+Asking for a different kind on a slot that is already open is refused. There is no silent
+swap, and the refusal names the kind the slot holds:
+
+```json
+{"tool": "open-pane", "params": {"slot": 2, "window": true}}
+// slot 2 is already beside the agent →
+// error: "slot 2 is a pane beside the agent; close it or use another slot"
+// the other two answers: "slot 2 is a window slot; …" and "slot 2 is an isolated pane; …"
+```
+
+Close the slot first, or pick another number. The arguments are checked before anything
+opens, and each bad combination has its own fixed answer:
+
+| Request | Answer |
+|---|---|
+| `window: true` and `isolated: true` | `isolated and window cannot both be true; a slot is one kind of pane` |
+| `window: true` with no `slot` | `window needs a slot number, so the window can be addressed later` |
+| `window: true` when the server runs outside tmux and herdr | `no window to open: this server is not running inside a terminal pane — use isolated: true` |
+| `window` sent to a reading tool | `window is not accepted here; this tool only reads a slot that already exists` |
+
 ### Where slots open
 
-Placement depends only on the slot number, so the layout is the same whichever slots
+These rules place a slot beside the agent. Placement depends only on the slot number, so the layout is the same whichever slots
 already exist:
 
 | Slot | Opens |
@@ -221,9 +259,19 @@ pane is moved or resized. The slot still opens, and the response says why:
 
 A zoomed window is left alone the same way. A window with no room for the grid keeps its
 panes where they are, and a cramped one gets the grid as far as it fits; both report
-`layoutApplied: false`. A `layout` sent with `isolated: true` is refused, since an
-isolated slot has no window. A server older than 2.2.0 sends no `layout` field, which is how a caller
-tells whether the grid is available.
+`layoutApplied: false`.
+
+The grid is for slots beside the agent. A window slot never joins it, and a `layout` sent
+with `window: true` or `isolated: true` is refused with `layout applies to slots beside
+the agent`. Two more reasons can come back in `layoutDetail`:
+
+| `layoutDetail` | Cause |
+|---|---|
+| `the window holds a window slot that was moved into it, so no pane was moved or resized` | The user moved a window slot's pane into the agent's window |
+| `a slot left by an earlier session is in this window; close it` | A slot an earlier agent session opened beside this pane is still there |
+
+A server older than 2.2.0 sends no `layout` field, which is how a caller tells whether
+the grid is available.
 
 ### Isolated slots: a pane nobody can see
 
@@ -244,55 +292,150 @@ that never mention the kind again.
 {"tool": "capture-pane", "params": {"slot": 4}}
 ```
 
-Omitting `isolated` means "whichever kind this slot already is" — not "visible". Asking
-for the wrong kind on an existing slot is an error, never a silent swap. `execute-command`
-is the one exception to the slot requirement: `isolated: true` with no slot opens a pane,
-runs the command, destroys the pane, and returns output with no slot at all.
+Omitting `isolated` means "whichever kind this slot already is", not "visible".
+`execute-command` is the one exception to the slot requirement. With `isolated: true` and
+no slot, it opens a pane, runs the command and destroys the pane. The result has output
+and no slot at all.
+
+Isolated slots belong to the server process, not to the agent session. A `/mcp`
+reconnect starts a new server process, so the isolated slots of the old one end with it.
+
+### Window slots: a window or tab of their own
+
+A window slot opens in a new tmux window in the agent's session, placed right after the
+agent's window, or in a new herdr tab in the agent's workspace. The user stays where they
+are: focus does not move, and the agent's window gains no pane. Use it for a dev server
+or a log the user may want to look at without it taking space beside the conversation.
+
+```json
+{"tool": "start-and-watch", "params": {
+  "slot": 5, "window": true,
+  "command": "npm run dev", "pattern": "ready in"
+}}
+// → {"slot": 5, "created": true, "event": "pattern:ready in", ...}
+// The user's window list gains "agent:5 · npm run dev".
+
+{"tool": "open-pane", "params": {"slot": 6, "window": true, "label": "api logs"}}
+// → {"slot": 6, "created": true, "isolated": false, "window": true,
+//    "layout": "default", "layoutApplied": true}
+```
+
+The window or tab name says which slot it is:
+
+| Event | Window or tab name |
+|---|---|
+| Opened | `agent:N`, or `agent:N · <label>` when `open-pane` sent a `label` |
+| `open-pane` with a `label` on the open slot | `agent:N · <label>` |
+| `start-and-watch` or `execute-command` starts a command | `agent:N · <command>`, the command cut to 32 characters |
+
+Renames stop once the slot's pane shares its window. When the user splits that window, or
+moves the pane into another one, the server leaves the name exactly as it is. Names reach
+tmux literally: a `#(…)` in a label or a command is shown, never run.
+
+`label` works on slots beside the agent too: their pane title becomes `agent · <label>`
+for slot 1 and `agent:N · <label>` for the others. A label keeps its first line only,
+turns control characters into spaces, and is refused above 40 characters. An isolated
+slot refuses it with `label applies to visible slots`.
+
+Closing a window slot kills its pane, never the window. tmux and herdr remove a window or
+tab when its last pane goes, so the window disappears with the slot. A pane the user split
+into that window keeps the window alive and is never touched.
 
 ### Closing
 
-`close-pane` kills panes the server created. A slot record that says the user opened the
-pane — older versions of this server took idle shells over as slots — is never killed: the
-pane is interrupted (`C-c`) and released, and the user's shell keeps running in it.
-Closing a slot that was never opened is not an error; it answers `action: "none"`. It
-refuses the pane the server itself is running in even when that pane carries a valid
-agent-owned record, which is what a subagent started inside an outer agent's helper pane
-looks like: closing it would destroy the session the request arrived through.
+`close-pane` kills panes this agent session created, whatever their kind.
+`slot: "all"` closes every slot the session holds: beside the agent, window and isolated.
+It also sweeps the session's panes that never received a slot number, such as a pane
+left by a call that failed halfway.
+
+Closing a slot that was never opened is not an error; it answers `action: "none"`. So
+does a slot whose pane belongs to no session: a pane an older server opened, or a shell an
+older version took over. Those are left exactly as they are. The pane the server itself
+runs in is never closed, so a subagent started inside an outer agent's helper pane cannot
+close the session its request arrived through.
+
+## Slot ownership: each agent session has its own slots
+
+Slots belong to the **agent session** that opened them. The session is the process that
+launched `tmux-mcp`, which for Claude Code is the Claude Code process itself, named by its
+pid and its start time, together with the agent's pane. The server writes that name into
+every pane it opens. A slot whose pane carries another name, or none, is not this
+session's: it is never listed, reused, reclaimed or closed.
+
+| What happens | Same session? | What the agent sees |
+|---|---|---|
+| `/mcp` reconnect, or the same Claude Code restarts the server | Yes | Its slots beside the agent and its window slots, listed and reused. Isolated slots end with the old server process |
+| Quit and start Claude Code again in the same pane, or `--resume` | No | None of the old slots. `list-slots` answers `[]` |
+| A Claude Code started inside one of the agent's helper panes | No | None of the parent's slots. It cannot erase, list, reuse or close them |
+| `claude -p` run from the agent's Bash tool | No | Its own slots, placed beside the agent's pane as usual |
+| The process that started the server has ended | — | Visible creation is refused with `the agent session that started this server has ended; restart it` |
+
+The start time is part of the name, so a later process that reuses the pid cannot inherit
+the slots. When the server cannot read its parent's start time at all, it refuses to open
+a slot beside the agent or in a window, with `cannot identify the agent session that
+started this server; use isolated: true`. Isolated slots and reads still work.
+
+```json
+// Inside a Claude Code that was started in the outer agent's slot 2:
+{"tool": "list-slots", "params": {}}
+// → []   the outer agent's slots 1 and 2 are not listed
+{"tool": "close-pane", "params": {"slot": "all"}}
+// → closes only what this inner session opened; the outer session's panes stay
+```
+
+**A finished session's slots stay on screen and belong to nobody.** Panes beside the agent
+keep the title "agent" or `agent:N`, and window slots keep their window. A later session
+never closes them, because the server cannot tell an abandoned dev server from one you
+still use. Close them by hand when you no longer need them. The same holds for every pane
+a 2.2.0 or older server opened: no older record says which session wrote it, so the first
+call after an upgrade opens a new slot 1 beside the old pane titled "agent".
+
+**Launch the binary directly.** The server takes its parent process as the session. A
+`tmux-mcp` started through a wrapper script sees the wrapper as its parent, and the
+wrapper is a new process on every reconnect, so that setup loses its slots each time.
+Point the MCP config's `command` at `tmux-mcp` itself.
+
+**A 2.2.0 server in another session keeps its old rules** until that session restarts. It
+can still clear a slot marker on the pane it runs in, and it still sees every slot in its
+window. Under herdr it can prune grid stamps; that affects only grid membership, and a
+2.3.0 server repairs the stamp when it reuses the slot. Restart the old session to end it.
 
 ## Tool reference
 
-Thirteen tools. The six that can open a pane take `isolated`; the four that read take a
-slot that must already exist; `list-slots` and `notify` take no pane at all.
+Thirteen tools. The six that can open a pane take `isolated` and `window`; the four that
+read take a slot that must already exist; `list-slots` and `notify` take no pane at all.
+Every wait argument is in seconds, defaults as listed, and is capped at 1500
+([Waits](#waits-are-capped-at-1500-seconds)).
 
 ### Working in a pane
 
 | Tool | Purpose | Arguments | Returns |
 |---|---|---|---|
-| `open-pane` | Get a pane to work in. With no arguments returns slot 1, opening it if needed. Repeated calls for the same slot return the same pane (`created: false`) | `slot`, `isolated`, `layout` | `{slot, created, isolated, layout, layoutApplied}`, plus `layoutDetail` when `layoutApplied` is `false` |
-| `execute-command` | Run a shell command and wait for it to finish | `command` *(required)*, `slot`, `isolated`, `timeoutSeconds` | `{slot, created, output, exitCode, timedOut}` — or `{output, exitCode, timedOut}` for the ephemeral `isolated`-with-no-`slot` form |
-| `send-keys` | Send keystrokes or literal text | `keys` *(required)*, `slot`, `isolated`, `literal`, `enter` | `{slot, created}` |
-| `run-in-repl` | Send input to a running REPL and wait for its prompt to reappear | `input` *(required)*, `promptPattern` *(required)*, `slot`, `isolated`, `timeout` | `{slot, created, output, exited}` |
-| `start-and-watch` | Start a command and monitor until a readiness pattern matches, a trigger fires, or the timeout expires | `command` *(required)*, `pattern` *(required)*, `slot`, `isolated`, `mode`, `triggers`, `timeout` | `WatchResult` |
-| `write-to-display` | Write coaching text the user sees, without it entering the model's context | `text` *(required)*, `slot`, `isolated`, `clear` | `{slot, created}` |
+| `open-pane` | Get a pane to work in. With no arguments returns slot 1, opening it if needed. Repeated calls for the same slot return the same pane (`created: false`) | `slot`, `isolated`, `window`, `layout`, `label` | `{slot, created, isolated, window, layout, layoutApplied}`, plus `layoutDetail` when `layoutApplied` is `false` |
+| `execute-command` | Run a shell command and wait for it to finish | `command` *(required)*, `slot`, `isolated`, `window`, `timeoutSeconds` (default 1500) | `{slot, created, output, exitCode, timedOut}`, or `{output, exitCode, timedOut}` for the one-shot `isolated`-with-no-`slot` form |
+| `send-keys` | Send keystrokes or literal text | `keys` *(required)*, `slot`, `isolated`, `window`, `literal` (default `true`), `enter` (default `false`) | `{slot, created, submit}` |
+| `run-in-repl` | Send input to a running REPL and wait for its prompt to reappear | `input` *(required)*, `promptPattern` *(required)*, `slot`, `isolated`, `window`, `timeout` (default 10) | `{slot, created, output, exited}` |
+| `start-and-watch` | Start a command and monitor until a readiness pattern matches, a trigger fires, or the timeout expires | `command` *(required)*, `pattern`, `slot`, `isolated`, `window`, `mode`, `triggers`, `timeout` (default 60) | `WatchResult` |
+| `write-to-display` | Write coaching text the user sees, without it entering the model's context | `text` *(required)*, `slot`, `isolated`, `window`, `clear` | `{slot, created}` |
 
 ### Reading a pane
 
-These four error on a slot that has not been opened. None of them accepts `isolated`: they
-read whichever kind the slot already is.
+These four error on a slot that has not been opened. None of them accepts `isolated` or
+`window`: they read whichever kind the slot already is.
 
 | Tool | Purpose | Arguments | Returns |
 |---|---|---|---|
-| `capture-pane` | Read terminal text. The preferred tool for output, logs and anything textual | `slot`, `lines`, `colors` | raw text, plus `structuredContent` `{slot, content}` with the same text |
+| `capture-pane` | Read terminal text. The preferred tool for output, logs and anything textual. On a full-screen program, `lines` returns the program's screen only | `slot`, `lines`, `colors` | raw text, plus `structuredContent` `{slot, content}` with the same text |
 | `screenshot-pane` | Render a PNG with full ANSI colors and layout via xterm.js. Use only when visual appearance matters | `slot`, `theme`, `output` | image, file path or HTML, plus `structuredContent`: `{slot}` for an image, `{slot, content}` for a text result, none on an error |
 | `pane-state` | OS-level process state — alive, waiting for input, exit code | `slot` | `{slot, panePid, foregroundPid, foregroundCmd, isAlive, waitingForInput, exitCode}` |
-| `watch-pane` | Monitor an already-open pane until a trigger fires | `slot`, `mode`, `triggers`, `timeout` | `WatchResult` (no `created`) |
+| `watch-pane` | Monitor an already-open pane until a trigger fires | `slot`, `mode`, `triggers`, `timeout` (default 60) | `WatchResult` (no `created`) |
 
 ### Slots and the user
 
 | Tool | Purpose | Arguments | Returns |
 |---|---|---|---|
-| `list-slots` | What this agent has open, and what is running in each. Other agents' panes and the user's own panes are not listed | — | `[{slot, isolated, origin, foregroundCmd, isAlive}]` |
-| `close-pane` | Close a helper pane. Created panes are killed; a pane the user opened is interrupted and released, never killed | `slot` (a number or `"all"`) | `[{slot, action, detail}]` — `action` is `killed`, `released`, `none` or `error` |
+| `list-slots` | What this agent session has open, and what is running in each, sorted by slot. Other sessions' panes and the user's own panes are not listed | — | `[{slot, isolated, window, origin, foregroundCmd, isAlive}]` |
+| `close-pane` | Close a slot of any kind. Panes this session created are killed; panes that belong to no session are left alone | `slot` (a number or `"all"`) | `[{slot, action, detail}]`, where `action` is `killed`, `released`, `none` or `error` |
 | `notify` | Show a transient message to the user. One-way: it cannot report anything about the terminal | `message` *(required)*, `duration` | text |
 
 **execute-command** wraps your command with `tee` and an exit-code file, and blocks
@@ -307,8 +450,48 @@ literal characters instead of an interrupt signal. To cancel a running process:
 {"tool": "send-keys", "params": {"keys": "C-c", "literal": false}}
 ```
 
+`list-slots` reports `origin: "created"` for every slot it lists. The other value,
+`"adopted"`, named a shell an older version took over; such panes belong to no session
+now, so they are not listed.
+
+### send-keys: did the line run?
+
+With `enter: true`, `send-keys` watches the shell after the Enter and says what it saw in
+`submit`:
+
+```json
+{"tool": "send-keys", "params": {"slot": 2, "keys": "make migrate", "enter": true}}
+// → {"slot": 2, "created": false, "submit": "confirmed"}
+```
+
+| `submit` | Meaning |
+|---|---|
+| `none` | `enter` was `false`; nothing was submitted |
+| `sent` | The keys went to something other than the pane's shell at its prompt (a REPL, a TUI, ssh, a busy shell), or they were key names (`literal: false`) |
+| `confirmed` | The shell showed it accepted the line: a program took over the terminal, or the line moved up above the cursor |
+| `unconfirmed` | The shell showed nothing either way. The line may or may not have run |
+
+`unconfirmed` is a success, not an error, and it comes with a second text item:
+
+```
+The Enter key was sent, but the server could not confirm the shell accepted the line,
+so it may or may not have run. Read the slot with capture-pane before sending anything
+else; sending the line again may run it twice.
+```
+
+Read the slot before you resend. A continuation prompt (`quote>`, `heredoc>`, a bare `>`)
+answers `unconfirmed`, because the shell is still waiting for the rest of the line.
+Background output that pushes the line up right after the Enter reads as `confirmed`;
+that is the one case where the check errs, and it errs that way. The server never says a
+submitted line was "not run". The only input error left is for text sent without Enter
+that the shell provably never read.
+
+### Watch results and exit status
+
 `start-and-watch` and `watch-pane` block until a trigger fires or the timeout expires, then
-return the result directly. Progress notifications are sent while monitoring.
+return the result directly. They send progress notifications while they wait, but only
+when the request carried a `_meta.progressToken`; each notification carries that token,
+`progress`, `total` (the timeout) and `message`.
 
 `WatchResult` structure:
 
@@ -316,22 +499,92 @@ return the result directly. Progress notifications are sent while monitoring.
 {
   "slot": 2,
   "created": true,
-  "event": "pattern:Serving HTTP",
-  "detail": "Ready — matched: Serving HTTP on port 8765",
-  "elapsed": 2.14,
-  "output": "Serving HTTP on port 8765 ...",
+  "event": "exit",
+  "detail": "the command exited with code 3",
+  "elapsed": 4.07,
+  "output": "FAIL ./internal/api ...",
+  "exitStatus": "exited",
+  "exitCode": 3,
+  "timeout": 60,
+  "timeoutClamped": false,
   "paneState": {
     "panePid": 12345,
-    "foregroundPid": 12347,
-    "foregroundCmd": "python3",
+    "foregroundPid": 12345,
+    "foregroundCmd": "zsh",
     "isAlive": true,
-    "waitingForInput": false
+    "waitingForInput": true
   }
 }
 ```
 
 `created` appears on `start-and-watch`, which can open a pane, and never on `watch-pane`,
-which cannot.
+which cannot. `output` is the screen text. It can include the line the server typed to
+start the command, and the `$ <command>` line the wrapper printed. The triggers skip both.
+
+Both exit fields are about one command: the one the latest `start-and-watch` started in
+the slot, in this server process. A command typed later, by the user or with `send-keys`,
+never changes them.
+
+| `exitStatus` | `exitCode` | When |
+|---|---|---|
+| `exited` | the command's own exit code | The command ended and the pane's shell is back in the foreground |
+| `running` | `null` | The command is still running |
+| `unknown` | `null` | The server cannot know. The code is never a guessed 0 |
+
+A watch that ends on `timeout` while the command still runs says `running`. Call
+`watch-pane` on the slot later and it reports `exited` with the code once the command
+ends. When the status is unknown because another command started in the slot during the
+watch, the detail ends with `another command was started in the slot`.
+
+`start-and-watch` gets the status by typing one short line that sources a script the
+server wrote. The script prints `$ <command>`, runs the command in a subshell, and writes
+its status to a file. Under fish it runs the command in a child `fish` instead. Two things
+follow:
+
+- **`cd`, `export`, `source .venv/bin/activate` and `nvm use` do not persist.** They
+  change the subshell, which ends with the command. To change the slot's shell itself, use
+  `send-keys` with `enter: true`.
+- **The fish child is non-interactive.** It reads `config.fish` without its interactive
+  branch, so abbreviations and functions defined only for interactive shells are missing.
+
+The status is `unknown` in these cases:
+
+| Case | Why |
+|---|---|
+| A command typed with `send-keys` | Only `start-and-watch` wraps a command |
+| The pane's foreground is not its shell at a prompt: ssh, `docker exec`, a REPL | The server types the bare command there, because the wrapper is shell syntax |
+| The pane's shell is csh or tcsh | The wrapper is written for bash, zsh, sh, dash, ksh and fish |
+| The server restarted between the start and the watch | The record of the command lives in the server process |
+| The command ran `exec` over the shell | No shell is left to write the status |
+
+In a pane narrower than 64 columns the typed line or the printed marker wraps, and part of
+it can reach the triggers. A `pattern` or the `error` trigger can then match the echo.
+`execute-command` keeps its own `exitCode`, which these limits do not touch.
+
+### Waits are capped at 1500 seconds
+
+Every wait stops at 1500 seconds. MCP clients drop a call that stays idle for 1800, so a
+capped wait comes back as a result rather than as a dropped call:
+
+| Argument | Default | Cap |
+|---|---|---|
+| `start-and-watch.timeout` | 60 | 1500 |
+| `watch-pane.timeout` | 60 | 1500 |
+| `run-in-repl.timeout` | 10 | 1500 |
+| `execute-command.timeoutSeconds` | 1500 | 1500 |
+
+A larger value is clamped, and the result says so. A watch sets `timeoutClamped: true`,
+and its timeout detail names both values:
+
+```
+Timed out after 1500s (the longest one call can wait; 3600 was asked for). Watch the slot again to keep waiting.
+```
+
+`execute-command` and `run-in-repl` add a text item such as `timeoutSeconds was clamped to
+1500 seconds, the longest one call can wait`. A value that is not a number, or is under
+one second, is refused: the message starts `timeout must be a number of seconds` or
+`timeout must be at least 1 second`. For a dev server or a build that runs longer, call `watch-pane` again on the
+same slot.
 
 ## Smart trigger system
 
@@ -353,15 +606,31 @@ comma-separated string in the `triggers` parameter.
 
 | Trigger | Fires when |
 |---|---|
-| `exit` | Foreground process exits |
+| `exit` | The command `start-and-watch` started ends (detail `the command exited with code N`), or the pane's process exits (`the pane's process exited`) |
 | `shell` | Terminal foreground command returns to an interactive shell |
 | `user_input` | OS kernel reports the foreground process is blocked reading from the tty |
-| `error` | New output matches `error:|fatal|panic|exception|failed|FAIL` |
+| `error` | New output matches `error:`, `error `, `fatal`, `panic`, `exception` or `failed` in any case, or the word `FAIL` |
 | `bell` | tmux window bell flag is set |
 | `idle:N` | No new output for N seconds |
 | `pattern:REGEX` | A new output line matches the regex |
 
 `start-and-watch` defaults to `exit,error`. `watch-pane` defaults to `exit,user_input,error`.
+
+When you need the exit code, pass `triggers: "exit"` alone. With `error` in the list, a
+test run that prints `FAIL` ends the watch before the command has exited, and the result
+says `running`:
+
+```json
+{"tool": "start-and-watch", "params": {
+  "slot": 3, "command": "go test ./...", "triggers": "exit", "timeout": 600
+}}
+// → {"slot": 3, "event": "exit", "detail": "the command exited with code 1",
+//    "exitStatus": "exited", "exitCode": 1, "timeout": 600, "timeoutClamped": false, ...}
+```
+
+The `exit` trigger fires on a command's end only for a command `start-and-watch` wrapped.
+When the status is `unknown` for one of the reasons above, use `shell` to stop when the
+pane's shell is back in the foreground.
 
 Watch a build, stop on error or after 10 seconds of silence:
 
@@ -452,12 +721,12 @@ No false positives from log messages. No missed prompts from non-standard prompt
 // → {"slot": 1, "created": true, "event": "pattern:ready in", "elapsed": 1.8,
 //    "output": "ready in 843ms"}
 
-// Slot 2 tails the log in a second pane, side by side with the first.
+// Slot 2 tails the log in a second pane, side by side with the first. No pattern:
+// the watch ends on its triggers.
 {"tool": "execute-command", "params": {"slot": 2, "command": "touch dev.log"}}
 {"tool": "start-and-watch", "params": {
   "slot": 2,
   "command": "tail -f dev.log",
-  "pattern": "never-matches-on-purpose",
   "triggers": "error,pattern:UnhandledPromiseRejection",
   "mode": "medium",
   "timeout": 300
@@ -538,6 +807,27 @@ original command even through pipelines.
 `clear` wipes the pane's line buffer only on a pane the server created. On a pane the user
 opened it never does: a half-typed command line belongs to them, so the screen is redrawn
 around it and successive writes append.
+
+### 5. A test run in its own window, with its exit code
+
+```json
+// Slot 7 opens as a new window named "agent:7", and the user's focus stays put.
+// The window is renamed "agent:7 · go test ./..." when the command starts.
+{"tool": "start-and-watch", "params": {
+  "slot": 7, "window": true,
+  "command": "go test ./...",
+  "triggers": "exit",
+  "timeout": 900
+}}
+// → {"slot": 7, "created": true, "event": "exit",
+//    "detail": "the command exited with code 0",
+//    "exitStatus": "exited", "exitCode": 0, "timeout": 900, "timeoutClamped": false, ...}
+
+// The user looks at the window whenever they like. The agent closes it when done;
+// a pane the user split into that window stays.
+{"tool": "close-pane", "params": {"slot": 7}}
+// → [{"slot": 7, "action": "killed"}]
+```
 
 ## Comparison with the original TypeScript implementation
 
@@ -623,11 +913,20 @@ environment: tmux sets `TMUX_PANE`, herdr sets `HERDR_ENV=1` and `HERDR_PANE_ID`
 - Neither verified, or no claim at all: tmux with no window. Visible slots are refused
   with a message saying so, and isolated slots still work.
 
-**Requirements.** herdr 0.9.1 (the version this is tested against), with `herdr` on
-`PATH` or its location in `HERDR_BIN_PATH`. The server reaches the herdr instance it runs
-in through the `HERDR_SOCKET_PATH` herdr sets in its panes. tmux is optional: isolated
-slots run on a private tmux server even under herdr, so without tmux on `PATH` an
-`isolated: true` request fails and visible slots keep working.
+**Requirements.** herdr 0.9.5, the version this release is tested against. Put `herdr` on
+`PATH`, or its location in `HERDR_BIN_PATH`. The server reaches the herdr instance it
+runs in through the `HERDR_SOCKET_PATH` herdr sets in its panes.
+
+**tmux stays required for isolated slots.** herdr has no pane that nobody can see, so an
+isolated slot runs on a private tmux server even under herdr, with no window and no client
+attached. Without tmux on `PATH`, an `isolated: true` request fails. Slots beside the
+agent and window slots are herdr panes and keep working.
+
+**Window slots are herdr tabs.** `window: true` creates an unfocused tab in the agent's
+workspace, labelled `agent:N`. A rename runs only while the slot's pane is the only pane
+in its tab. Closing the slot closes the pane, and herdr removes the tab once it is empty.
+A window slot the user moves with `herdr pane move` keeps its id, so the server still finds
+it and it is still a window slot.
 
 **Where slot records live.** tmux keeps them as pane options. herdr has no equivalent, so
 the server writes them to a state file, one per herdr instance:
@@ -651,6 +950,16 @@ beside the records, in `<sha256 of the herdr socket path>.layout.json`. To lay a
 the server moves its slot panes to a holding tab and back in grid order, then restores
 focus. When the cursor is in a slot pane of a tab that is not in view, the tab is left
 as it is and the response says so.
+
+[Slot ownership](#slot-ownership-each-agent-session-has-its-own-slots) needs a third file:
+
+```
+$XDG_STATE_HOME/tmux-mcp/herdr/<sha256 of the herdr socket path>.owners.json
+```
+
+It names the agent session that owns each pane, and the slot's kind. Only 2.3.0 and
+later read or write it, so the records file and the layout file keep their 2.2.0 shapes.
+Like the records file, it takes the file lock and is replaced atomically.
 
 **Restored sessions.** When herdr restores a saved session, it recreates panes with new
 terminal ids. The records for the old ones no longer match, so restored helper panes are
@@ -690,14 +999,18 @@ Channel notifications include:
 - `meta.slot`: which helper slot fired — the same number every tool takes
 - `meta.event`: trigger type (`exit`, `error`, `user_input`, `timeout`, etc.)
 - `meta.detail`: explanation
-- `meta.exitCode` / `meta.isAlive`: process state (for exit events)
+- `meta.exitStatus`: `exited`, `running` or `unknown`, for the command the latest
+  `start-and-watch` started in the slot
+- `meta.exitCode`: present only when the code is known: that command's code, or the
+  status of a pane whose process exited. Never a guessed 0
+- `meta.isAlive`: whether the pane's process is still running
 
 Without `--channel`, no channel capability is declared and no notifications are sent.
 
 ## Development
 
-**Prerequisites:** Go 1.26.1+, tmux 3.2+; herdr 0.9.1 for the herdr scenarios, which are
-skipped without it
+**Prerequisites:** Go 1.26.1+, tmux 3.2+ (the suite runs on tmux 3.8); herdr 0.9.5 for
+the herdr scenarios, which are skipped without it
 
 ```bash
 go build -o tmux-mcp .
@@ -714,6 +1027,9 @@ go test ./...          # full suite (tmux must be running)
 | `backend_tmux.go` | The tmux `Backend`: every tmux invocation in the program lives here |
 | `backend_herdr.go` | The herdr `Backend`: every herdr invocation lives here; isolated slots are handed to a private tmux server |
 | `herdr_registry.go`, `herdr_lock_*.go` | The herdr slot-record state file, its witness check, and the file lock that serialises writes |
+| `herdr_owners.go` | The herdr owners file: which agent session owns each slot, and its kind |
+| `session.go` | The agent session: the parent process's pid and start time, and the refusals when it cannot be read or has ended |
+| `tracked_run.go`, `run_dir_*.go` | `start-and-watch`'s exit status: the wrapper script, the per-slot record of the started command, and the sweep of run directories left by dead servers |
 | `agent_tools.go` | The thirteen tool registrations and their handlers |
 | `helper_panes.go` | Helper-pane policy: slot resolution, reclaim, placement, ownership marks, teardown, waiting for a shell and confirming typed input landed, `execute-command`'s run-and-wait |
 | `pane_arg.go` | The shared `slot`/`isolated` argument parser, the retired-argument rejection, and the response types |
@@ -744,6 +1060,13 @@ go test ./...          # full suite (tmux must be running)
 | `backend_herdr_test.go`, `herdr_send_test.go` | The same scenarios against a private herdr session (skipped without herdr); text starting with a dash |
 | `herdr_registry_test.go`, `herdr_unit_test.go` | The state file's witness, locking, snapshot under the lock, write-only-on-change and corrupt-file recovery; key-name mapping; error text naming no multiplexer |
 | `helper_panes_test.go`, `pane_arg_test.go` | Policy and argument-parsing units |
+| `session_test.go`, `session_slots_test.go` | Session ownership: a nested agent, a new session in the same pane, a reconnect, records from older servers, the herdr owners file |
+| `window_slots_test.go` | Window slots under tmux and herdr: focus, fixed kind, titles and literal names, closing beside a user pane, the grid ignoring them |
+| `exit_status_test.go`, `tracked_run_test.go` | `exitStatus` and `exitCode` per slot kind and shell, the wrapper's limits, stale and replaced records, the run-directory cleanup |
+| `send_submit_test.go`, `send_submit_fresh_test.go` | `submit` values, a scrolled pane, no tty probe, a continuation prompt, a fresh pane never reported as "not run" |
+| `wait_cap_test.go` | The 1500-second cap, the clamp notes and refusals, `run-in-repl`'s deadline on read errors, progress only with a token |
+| `capture_screens_test.go` | A full-screen program's capture with `lines`, and herdr captures while a pane prints |
+| `probe_test.go` | The tmux and herdr behaviour this release depends on, pinned as tests |
 | `e2e_test.go`, `scenarios_test.go` | MCP client harness, individual tools, multi-step scenarios including channel mode |
 | `missing_tests_test.go`, `process_test.go`, `screenshot_test.go` | Review-driven gap coverage, OS process inspection, renderer |
 
@@ -779,6 +1102,60 @@ back in `start-and-watch`.
 The call carried a pane, window or session identifier. This server has no such argument:
 use `slot`. The refusal is deliberate — an ignored identifier would send the call to slot
 1 and report success.
+
+### send-keys answers submit: "unconfirmed"
+
+The Enter was sent, and the shell showed no sign either way. Do not send the line again
+yet: it may already be running. Read the pane first:
+
+```json
+{"tool": "capture-pane", "params": {"slot": 2, "lines": 20}}
+```
+
+If the line is still sitting at the prompt, or the pane shows a continuation prompt such
+as `quote>`, finish or clear it before you resend.
+
+### start-and-watch returns exitStatus "unknown"
+
+The server could not know the code. The command was typed into something other than the
+pane's shell at its prompt (ssh, a REPL, csh), or another command started in the slot
+during the watch, or the server restarted since the command started. The [limits
+table](#watch-results-and-exit-status) lists every case. Start the command again with
+`start-and-watch` from a shell prompt to get a code.
+
+### cd or export in start-and-watch did not stick
+
+`start-and-watch` runs its command in a subshell, so a directory or variable change ends
+with it. Change the slot's shell with `send-keys`:
+
+```json
+{"tool": "send-keys", "params": {"slot": 1, "keys": "cd services/api && source .venv/bin/activate", "enter": true}}
+```
+
+### A wait stopped at 1500 seconds
+
+Every wait is capped at 1500 seconds; `timeoutClamped: true` or the clamp note says the
+value you sent was larger. The command is still running in its slot. Call `watch-pane` on
+the same slot to keep waiting.
+
+### After upgrading, an old pane titled "agent" sits beside the new slot 1
+
+The old pane was opened by a 2.2.0 or older server and belongs to no session, so 2.3.0
+never reuses or closes it. Close it by hand, once per window. Panes left by a Claude Code
+session that has ended stay on screen the same way.
+
+### list-slots is empty after restarting Claude Code
+
+A new Claude Code session is a new agent session, even in the same pane, so it sees none
+of the old session's slots. Close the old panes by hand, or leave them for the user. A
+`/mcp` reconnect keeps visible slots; if a reconnect loses them, check that the MCP config
+launches `tmux-mcp` directly rather than through a wrapper script.
+
+### Opening a slot fails with "cannot identify the agent session that started this server"
+
+The server could not read the start time of the process that launched it, so it cannot
+name the session that would own a visible slot. Pass `isolated: true` with a slot number;
+isolated slots do not depend on the session.
 
 ### pane-state reports waitingForInput=false when a prompt is visible
 

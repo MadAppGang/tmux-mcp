@@ -5,6 +5,144 @@ All notable changes to tmux-mcp are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] — 2026-12-02
+
+Same thirteen tools. New optional arguments and new response fields; no argument or field
+was removed.
+
+### Added
+
+- **`window: true` on the six creating tools.** `open-pane`, `send-keys`, `run-in-repl`,
+  `execute-command`, `start-and-watch` and `write-to-display` can open a slot in a window
+  of its own: a new tmux window in the agent's session, inserted right after the agent's
+  window, or a new herdr tab in the agent's workspace. The user's focus does not move,
+  and the agent's window gains no pane. A window slot needs a slot number and is reached
+  by that number alone, like any other slot. The window is named `agent:N`, or
+  `agent:N · <label>`. `start-and-watch` and `execute-command` rename it
+  `agent:N · <command>`, cut to 32 characters, but only while the slot's pane is alone in
+  its window or tab. Titles reach tmux literally, so `#(…)` in a label or a command never
+  runs. `window: true` with `isolated: true` is refused, as is `window: true` with no
+  slot, and `window: true` outside a terminal pane (`use isolated: true`). The four
+  reading tools, `close-pane`, `list-slots` and `notify` refuse `window`.
+- **`open-pane` takes `label`.** A short name shown with the slot number: in the window
+  or tab name of a window slot, and in the pane title of a slot beside the agent
+  (`agent · <label>` for slot 1, `agent:N · <label>` for the others). It is cut to its
+  first line, its control characters become spaces, and a result over 40 characters is
+  refused. `label` on an existing visible slot renames it. An isolated slot refuses it
+  with `label applies to visible slots`.
+- **`start-and-watch` reports the exit status of the command it started.** `WatchResult`
+  gains `exitStatus` (`"exited"`, `"running"` or `"unknown"`) and `exitCode`, an integer
+  only when `exitStatus` is `"exited"` and `null` otherwise. The code is never a guessed
+  0: when the server cannot know it, the status is `"unknown"`. Both fields describe the
+  command the latest `start-and-watch` started in the slot, in this server process, and
+  nothing typed after it. `watch-pane` reports the same two fields. The `exit` trigger
+  now also fires when that command ends, with the detail `the command exited with code
+  N`; a pane whose process exits gives `the pane's process exited`. Channel
+  notifications carry `meta.exitStatus`, and `meta.exitCode` only when the code is known.
+- **`start-and-watch`'s `pattern` is optional.** With no pattern the watch ends on its
+  triggers, by default when the command exits or prints an error.
+- **`send-keys` reports what became of the Enter.** The response gains `submit`:
+  `"none"` when `enter` was false, `"sent"` when the keys went to something other than
+  the pane's shell at its prompt (a REPL, a TUI, ssh, a busy shell) or were key names,
+  `"confirmed"` when the shell showed it accepted the line, and `"unconfirmed"` when it
+  showed nothing either way. `"unconfirmed"` is a success with a second text item: the
+  line may have run, so read the slot with `capture-pane` before sending it again.
+- **`WatchResult` carries `timeout` and `timeoutClamped`.** `timeout` is the wait the
+  call used, in seconds; `timeoutClamped` is `true` when the requested value was above
+  1500.
+- **`open-pane` and `list-slots` report `window`.** Together with `isolated` it names
+  the slot's kind: a slot with neither is beside the agent. These two tools are the only
+  ones that report kind.
+
+### Fixed
+
+- **A nested agent's server leaves its parent's slots alone.** A Claude Code started
+  inside a helper pane used to find its parent's record on its own pane and erase it,
+  and could list, reuse and close the parent's other slots. Its server now sees none of
+  them.
+- **`list-slots` lists only this agent session's slots.** It used to list every slotted
+  pane in the window, including other agents' slots.
+- **`send-keys` never says a line that ran was "not run".** After an Enter, the server
+  either confirms the line, or answers `submit: "unconfirmed"`. The only input error left
+  is for text sent without Enter that the shell provably never read.
+- **Waits are capped at 1500 seconds, and the result says so.** `watch-pane`,
+  `start-and-watch`, `run-in-repl` and `execute-command` all stop at 1500 seconds, below
+  the 1800-second idle limit MCP clients put on a call, so a long wait comes back as a
+  result rather than as a dropped call. A clamped watch says `Timed out after 1500s (the
+  longest one call can wait; 3600 was asked for). Watch the slot again to keep waiting.`
+  `execute-command` and `run-in-repl` add the text item `<name> was clamped to 1500
+  seconds, the longest one call can wait`. `run-in-repl` now returns by its deadline
+  even while its reads keep failing.
+- **Progress notifications are sent only when the request carried a `progressToken`.**
+  Each one carries that token, `progress`, `total` (the timeout) and `message`.
+- **A dead pane reads as dead on tmux 3.8.** tmux 3.8 leaves `#{pane_pid}` empty on a
+  dead pane, which read as a pane that was gone. The `exit` trigger never fired and
+  `pane-state` refused the slot. Both now see the dead pane.
+- **`capture-pane` with `lines` no longer mixes the shell's history into a full-screen
+  program.** On a tmux pane showing `less`, `vim` or `htop`, `lines: 200` returned the
+  normal screen's history above the program's screen. It now returns the program's
+  screen only, and a second text item says the history was left out. The first text
+  item and `structuredContent` are still the captured text, byte for byte. herdr does
+  not report which screen a pane shows, so herdr panes are read as before.
+
+### Changed
+
+- **Slots belong to the agent session, not to the pane.** The agent session is the
+  Claude Code process that launched the server, named by its pid and start time,
+  together with the agent's pane. A `/mcp` reconnect is the same session, so its
+  visible slots (beside and window) are listed and reused. Isolated slots belong to the
+  server process and end with it, as before. A new session in the same pane (quit and
+  restart, or `--resume`) sees none of the old slots, and a nested agent sees none of
+  its parent's. When the server cannot read its parent's start time, visible creation
+  is refused with `cannot identify the agent session that started this server; use
+  isolated: true`; isolated slots and reads still work.
+- **Panes left by older servers or by ended sessions are no session's.** They are never
+  listed, reused, reclaimed or closed, `slot: "all"` included. They stay on screen,
+  titled "agent" or `agent:N`, and are yours to close by hand. That includes a shell an
+  older version took over: `close-pane` used to interrupt and release it, and now
+  answers `action: "none"` and leaves it as it is.
+- **`start-and-watch` runs its command in a subshell.** Under fish it runs in a child
+  `fish`. `cd`, `export`, `source .venv/bin/activate` and `nvm use` therefore no longer
+  persist into later commands in the slot. Use `send-keys` to change the slot's shell
+  itself. The child fish is non-interactive, so it reads `config.fish` without the
+  interactive branch.
+- **`execute-command`'s default timeout is 1500 seconds.** It used to wait without a
+  limit.
+- **A wait that is not a number, or is under one second, is refused.** The refusals are
+  `<name> must be a number of seconds` and `<name> must be at least 1 second`.
+  `execute-command`'s old `timeoutSeconds: 0`, meaning no timeout, is refused too.
+- **`open-pane`'s grid refusal names the kind it is for.** `layout` with `isolated: true`
+  or `window: true` is refused with `layout applies to slots beside the agent`. A window
+  slot never joins the grid. Two new `layoutDetail` reasons: `the window holds a window
+  slot that was moved into it, so no pane was moved or resized`, and `a slot left by an
+  earlier session is in this window; close it`.
+- **`isolated: false` means the same as omitting it.** Only `true` states a kind. A call
+  that echoes `isolated: false` to an isolated slot now reaches that slot instead of
+  being refused.
+- **herdr keeps slot ownership in a new file.** `<sha256 of the herdr socket
+  path>.owners.json` sits beside the slot records and the layout file, which keep their
+  2.2.0 shapes. Only 2.3.0 and later read or write it.
+
+### Mixed versions and upgrading
+
+- **A 2.2.0 server still running in another Claude session keeps its old behaviour**
+  until that session restarts; a 2.3.0 binary cannot change it. It can still clear a
+  slot marker on the pane it runs in, and it still sees every slot in its window. Under
+  herdr it can prune layout stamps. That costs grid membership only, a 2.3.0 server
+  repairs the stamp when it reuses the slot, and it never touches ownership. The
+  exposure ends when the old session restarts.
+- **The first call after the upgrade opens a new slot 1 beside the old pane titled
+  "agent".** The old pane belongs to no session. Close it by hand, once per window.
+- **A `tmux-mcp` launched through a wrapper script loses its slots across
+  reconnects.** The server takes its parent process as the agent session, so it sees
+  the wrapper, which is new on every reconnect. Launch the binary directly from the MCP
+  config.
+- **The exit status has limits.** It is `"unknown"` for a command typed with
+  `send-keys`; when the pane's shell is not at its prompt or is not bash, zsh, sh, dash,
+  ksh or fish (ssh, `docker exec`, a REPL, csh, tcsh); after a server restart between
+  the start and the watch; and after `exec` over the shell. In a pane narrower than 64
+  columns, part of the typed wrapper line can reach the triggers.
+
 ## [2.2.0] — 2026-11-07
 
 Same thirteen tools. `open-pane` gains one optional argument, and its response gains
