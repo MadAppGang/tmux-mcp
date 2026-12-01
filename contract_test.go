@@ -209,6 +209,7 @@ func TestOpenedPaneLayoutFields(t *testing.T) {
 	}{
 		{"default", openedPane{Layout: "default", LayoutApplied: true}},
 		{"isolated", openedPane{Isolated: true, Layout: "default", LayoutApplied: true}},
+		{"window", openedPane{Window: true, Layout: "default", LayoutApplied: true}},
 		{"grid applied", openedPane{Layout: "agent-grid", LayoutApplied: true}},
 		{"grid refused", openedPane{Layout: "agent-grid", LayoutApplied: false,
 			LayoutDetail: "the window holds a pane the user opened, so no pane was moved or resized"}},
@@ -271,11 +272,13 @@ func TestNoResponseCarriesAnId(t *testing.T) {
 		"execResult":      execResult{slotResolution: slotResolution{Slot: 1, Created: creating(false)}, Output: "x", ExitCode: 1, TimedOut: true},
 		"WatchResult": WatchResult{
 			Slot: 2, Created: creating(false), Event: "exit", Detail: realFailure,
-			Output: "...", PaneState: &PaneState{PanePID: 7},
+			Output: "...", ExitStatus: exitStatusExited, ExitCode: new(int), PaneState: &PaneState{PanePID: 7},
 		},
 		"closedPane":    closedPane{Slot: 1, Action: actionError, Detail: realFailure},
 		"slotListing":   slotListing{Slot: 2, Isolated: true, Origin: originCreated, ForegroundCmd: "python3", IsAlive: true},
+		"windowListing": slotListing{Slot: 3, Window: true, Origin: originCreated, ForegroundCmd: "zsh", IsAlive: true},
 		"openedPane":    openedPane{slotResolution: slotResolution{Slot: 2, Created: creating(true)}, Isolated: true},
+		"windowPane":    openedPane{slotResolution: slotResolution{Slot: 3, Created: creating(true)}, Window: true},
 		"oneShotResult": oneShotResult{Output: "x", ExitCode: 0, TimedOut: false},
 	} {
 		data, err := json.Marshal(response)
@@ -609,7 +612,7 @@ func TestChannelEventNamesTheSlot(t *testing.T) {
 		t.Run("slot "+strconv.Itoa(slot), func(t *testing.T) {
 			c, self := agentPaneFixture(t, "--channel")
 			pane := openSlot(t, c, self, slot)
-			tmuxExec(t, "set-option", "-t", pane, "remain-on-exit", "on")
+			tmuxExec(t, "set-option", "-p", "-t", pane, "remain-on-exit", "on")
 			drainNotifications(c)
 
 			var result map[string]any
@@ -727,11 +730,16 @@ func TestIsolatedIsDeclaredOnCreatingToolsOnly(t *testing.T) {
 	c := newMCPClient(t)
 	for name, schema := range toolSchemas(t, c) {
 		props, _ := schema["properties"].(map[string]any)
-		_, declared := props["isolated"]
 		want := containsString(creating, name)
-		if declared != want {
-			t.Errorf("%s declares isolated=%v, want %v (the six tools that can open a pane declare "+
-				"it; the four reading tools and the two registry tools do not)", name, declared, want)
+		for _, arg := range []string{"isolated", "window"} {
+			if _, declared := props[arg]; declared != want {
+				t.Errorf("%s declares %s=%v, want %v (the six tools that can open a pane declare "+
+					"it; the four reading tools and the two registry tools do not)", name, arg, declared, want)
+			}
+		}
+		// label names a slot's pane, which only open-pane is about.
+		if _, declared := props["label"]; declared != (name == "open-pane") {
+			t.Errorf("%s declares label=%v, want it on open-pane only", name, declared)
 		}
 	}
 
@@ -745,6 +753,13 @@ func TestIsolatedIsDeclaredOnCreatingToolsOnly(t *testing.T) {
 	}
 	if got := res.text(t, "capture-pane"); got != isolatedNotAcceptedText {
 		t.Errorf("capture-pane refused isolated with %q, want exactly %q", got, isolatedNotAcceptedText)
+	}
+	res = callTool(t, c, "capture-pane", map[string]any{"slot": 1, "window": true})
+	if !res.IsError {
+		t.Fatalf("capture-pane accepted window: %v", res)
+	}
+	if got := res.text(t, "capture-pane"); got != windowNotAcceptedText {
+		t.Errorf("capture-pane refused window with %q, want exactly %q", got, windowNotAcceptedText)
 	}
 }
 
@@ -871,7 +886,7 @@ func TestNoIdReachesAnyContentBlock(t *testing.T) {
 	// A dead pane, which is a pane tmux still knows about and no process is
 	// behind — the state pane-state reports through a different branch.
 	dead := openSlot(t, c, self, 2)
-	tmuxExec(t, "set-option", "-t", dead, "remain-on-exit", "on")
+	tmuxExec(t, "set-option", "-p", "-t", dead, "remain-on-exit", "on")
 	tmuxExec(t, "send-keys", "-t", dead, "exit", "Enter")
 	waitForPaneDead(t, dead)
 	scan("pane-state (dead pane)", c.callToolRaw(t, "pane-state", map[string]any{"slot": 2}))
@@ -890,9 +905,10 @@ func TestNoIdReachesAnyContentBlock(t *testing.T) {
 	scan("notifications/claude/channel", payload)
 
 	// Teardown, whose per-pane detail strings are the closest thing this surface
-	// has to a free-text field. The self pane is marked into slot 3 first, so the
-	// refusal that names it is scanned too — it is the one refusal that has a
-	// real pane in hand while it writes its sentence.
+	// has to a free-text field. The self pane is first marked into slot 3 the
+	// way an outer agent's older server would have marked it: a record that
+	// carries no session, so this session neither closes nor names it, and the
+	// answer for slot 3 is scanned with a real pane in that state.
 	tmuxExec(t, "set-option", "-p", "-t", self, paneOptWitness, self)
 	tmuxExec(t, "set-option", "-p", "-t", self, paneOptOwner, ownerAgent)
 	tmuxExec(t, "set-option", "-p", "-t", self, paneOptSlot, "3")
@@ -951,6 +967,16 @@ func TestClosePaneRefusesAStatedKind(t *testing.T) {
 		}
 	}
 
+	for _, stated := range []any{true, false} {
+		res := callTool(t, c, "close-pane", map[string]any{"slot": 2, "window": stated})
+		if !res.IsError {
+			t.Fatalf("close-pane accepted window:%v: %v", stated, res)
+		}
+		if got := res.text(t, "close-pane"); got != closeWindowNotAcceptedText {
+			t.Errorf("close-pane refused window:%v with %q, want exactly %q", stated, got, closeWindowNotAcceptedText)
+		}
+	}
+
 	// The refusal is not a no-op dressed as one: the pane it would have killed
 	// is still there.
 	if !paneExists(t, pane) {
@@ -982,7 +1008,7 @@ func TestPaneArgumentsAreRefusedWhereThereIsNoPane(t *testing.T) {
 	c, _ := agentPaneFixture(t)
 
 	for _, tool := range []string{"list-slots", "notify"} {
-		for _, arg := range []any{"slot", "isolated"} {
+		for _, arg := range []any{"slot", "isolated", "window"} {
 			name, _ := arg.(string)
 			args := map[string]any{"message": "hello"}
 			if name == "slot" {
@@ -1007,4 +1033,128 @@ func TestPaneArgumentsAreRefusedWhereThereIsNoPane(t *testing.T) {
 				"nothing", tool, res)
 		}
 	}
+}
+
+// TestSendKeysContract: send-keys answers submit on every call, its
+// description says what the values mean, and no error text left in the server
+// claims that a submitted line was not run.
+func TestSendKeysContract(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires tmux")
+	}
+	c, _ := agentPaneFixture(t)
+
+	raw := c.call(t, "tools/list", map[string]any{})
+	var list struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	described := false
+	for _, tool := range list.Tools {
+		if tool.Name != "send-keys" {
+			continue
+		}
+		described = true
+		for _, want := range []string{"submit", `"none"`, `"sent"`, `"confirmed"`, `"unconfirmed"`, "capture-pane"} {
+			if !strings.Contains(tool.Description, want) {
+				t.Errorf("send-keys' description lacks %s:\n%s", want, tool.Description)
+			}
+		}
+	}
+	if !described {
+		t.Fatal("tools/list has no send-keys")
+	}
+
+	for _, args := range []map[string]any{
+		{"keys": "echo contract-probe"},
+		{"keys": "", "enter": true},
+		{"keys": "C-c", "literal": false, "enter": true},
+	} {
+		res := callTool(t, c, "send-keys", args)
+		if res.IsError {
+			t.Fatalf("send-keys %v failed: %s", args, res.text(t, "send-keys"))
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(res.text(t, "send-keys")), &out); err != nil {
+			t.Fatalf("send-keys %v answered %q: %v", args, res.text(t, "send-keys"), err)
+		}
+		switch out["submit"] {
+		case submitNone, submitSent, submitConfirmed, submitUnconfirmed:
+		default:
+			t.Errorf("send-keys %v answered submit %v, want one of none, sent, confirmed, unconfirmed", args, out["submit"])
+		}
+	}
+
+	for _, err := range []error{errShellNotReady, errInputNotTaken, errInputUnconfirmed} {
+		if strings.Contains(err.Error(), "line it holds was not run") || strings.Contains(err.Error(), "Enter key") {
+			t.Errorf("an input error still claims a submitted line was not run: %q", err)
+		}
+	}
+}
+
+// startAndWatchExitSentence is the sentence start-and-watch's description
+// carries about what exitStatus and exitCode describe.
+const startAndWatchExitSentence = "exitStatus and exitCode describe the command that the latest " +
+	"start-and-watch started in the slot; they say nothing about a command the user typed later, " +
+	"or about input sent with send-keys."
+
+// TestStartAndWatchContract: pattern is optional, command is required, and the
+// description states what the exit fields describe and that the command runs
+// in a subshell.
+func TestStartAndWatchContract(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires tmux")
+	}
+	c := newMCPClient(t)
+	schema := toolSchemas(t, c)["start-and-watch"]
+	props, _ := schema["properties"].(map[string]any)
+	if _, ok := props["pattern"]; !ok {
+		t.Fatalf("start-and-watch declares no pattern: %v", props)
+	}
+	required, _ := schema["required"].([]any)
+	if containsString(anyStrings(required), "pattern") || !containsString(anyStrings(required), "command") {
+		t.Errorf("start-and-watch requires %v, want command and not pattern", required)
+	}
+
+	raw := c.call(t, "tools/list", map[string]any{})
+	var list struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	for _, tool := range list.Tools {
+		if tool.Name != "start-and-watch" {
+			continue
+		}
+		for _, want := range []string{startAndWatchExitSentence, "subshell", "exitStatus", "pattern is optional"} {
+			if !strings.Contains(tool.Description, want) {
+				t.Errorf("start-and-watch's description lacks %q:\n%s", want, tool.Description)
+			}
+		}
+	}
+
+	// A start-and-watch with no pattern ends on its triggers.
+	w := watch(t, c, "start-and-watch", map[string]any{"command": "exit 5", "isolated": true, "slot": 9, "timeout": 20})
+	requireExited(t, w, 5)
+	c.callToolJSON(t, "close-pane", map[string]any{"slot": 9}, &[]closedPane{})
+}
+
+// anyStrings keeps the strings of a decoded JSON array.
+func anyStrings(values []any) []string {
+	var out []string
+	for _, v := range values {
+		if s, ok := v.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
 }

@@ -255,8 +255,8 @@ func TestReclaimedPaneStartsInTheServersDirectory(t *testing.T) {
 // all: the mark the split writes does not stick, and neither does the claim.
 type unrecordedSplit struct{ Backend }
 
-func (u *unrecordedSplit) OpenBeside(ctx context.Context, place placement) (paneRef, error) {
-	pane, err := u.Backend.OpenBeside(ctx, place)
+func (u *unrecordedSplit) OpenBeside(ctx context.Context, place placement, s agentSession) (paneRef, error) {
+	pane, err := u.Backend.OpenBeside(ctx, place, s)
 	if err == nil {
 		_ = u.Backend.ClearMarks(ctx, pane)
 	}
@@ -296,6 +296,10 @@ type scriptedPane struct {
 	polls  int
 	sends  []string
 }
+
+// Self answers that this double runs in no window: newSlots reads it once to
+// learn the agent session's pane, and the send path never needs one.
+func (s *scriptedPane) Self(context.Context) (paneRef, error) { return paneRef{}, errNoWindow }
 
 func (s *scriptedPane) Foreground(context.Context, paneRef) (*PaneState, error) {
 	s.mu.Lock()
@@ -340,7 +344,7 @@ func TestSendValidatedNeedsTwoReadySamples(t *testing.T) {
 	}
 	pane := &scriptedPane{states: []PaneState{readyState(), busyState()}}
 	sl := newSlots(pane)
-	if err := sl.sendValidated(context.Background(), newPaneRef("%1"), "ls", true, true); err != nil {
+	if _, err := sl.sendValidated(context.Background(), newPaneRef("%1"), "ls", true, true); err != nil {
 		t.Fatalf("sendValidated: %v", err)
 	}
 	if want := []string{"ls+enter"}; strings.Join(pane.sends, "|") != strings.Join(want, "|") {
@@ -358,7 +362,7 @@ func TestNamedKeysAreNeverValidated(t *testing.T) {
 		pane := &scriptedPane{states: []PaneState{st}}
 		sl := newSlots(pane)
 		started := time.Now()
-		if err := sl.sendValidated(context.Background(), newPaneRef("%1"), "C-c", false, false); err != nil {
+		if _, err := sl.sendValidated(context.Background(), newPaneRef("%1"), "C-c", false, false); err != nil {
 			t.Fatalf("sendValidated(C-c): %v", err)
 		}
 		if took := time.Since(started); took > time.Second {

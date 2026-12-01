@@ -17,7 +17,10 @@ notifications/claude/channel. Each notification includes:
   - meta.event: event type (exit, error, user_input, shell, idle:N,
                             bell, pattern:<regex>, timeout)
   - meta.detail: explanation of what triggered the event
-  - meta.exitCode: process exit code (for exit events)
+  - meta.exitStatus: exited, running or unknown, for the command the latest
+                    start-and-watch started in the slot
+  - meta.exitCode: the exit code, present only when it is known: the
+                  command's, or that of a pane whose process exited
   - meta.isAlive: whether the process is still running
 
 When you receive a channel notification:
@@ -66,10 +69,19 @@ func (e *ChannelEmitter) Emit(ctx context.Context, result *WatchResult) {
 // the four paths a pane id escaped through that no response type covers: a
 // notification body is not a response struct, so nothing that marshalled
 // response types could see it.
+//
+// A code is named only when it is known: the tracked command's own, or the
+// status of a pane whose process has exited.
 func channelText(r *WatchResult) string {
-	if r.PaneState != nil && r.Event == "exit" {
-		return fmt.Sprintf("slot %d: %s — process exited (code %d). %s",
-			r.Slot, r.Event, r.PaneState.ExitCode, r.Detail)
+	if r.Event == "exit" {
+		if r.ExitCode != nil {
+			return fmt.Sprintf("slot %d: %s — command exited (code %d). %s",
+				r.Slot, r.Event, *r.ExitCode, r.Detail)
+		}
+		if r.PaneState != nil && !r.PaneState.IsAlive {
+			return fmt.Sprintf("slot %d: %s — process exited (code %d). %s",
+				r.Slot, r.Event, r.PaneState.ExitCode, r.Detail)
+		}
 	}
 	return fmt.Sprintf("slot %d: %s — %s", r.Slot, r.Event, r.Detail)
 }
@@ -83,9 +95,18 @@ func channelMeta(r *WatchResult) map[string]any {
 		"detail":      r.Detail,
 		"elapsedSecs": fmt.Sprintf("%.2f", r.Elapsed),
 	}
+	if r.ExitStatus != "" {
+		m["exitStatus"] = r.ExitStatus
+	}
 	if r.PaneState != nil {
-		m["exitCode"] = fmt.Sprintf("%d", r.PaneState.ExitCode)
 		m["isAlive"] = fmt.Sprintf("%v", r.PaneState.IsAlive)
+	}
+	// exitCode is present only when it is known, never as a guessed 0.
+	switch {
+	case r.ExitCode != nil:
+		m["exitCode"] = fmt.Sprintf("%d", *r.ExitCode)
+	case r.PaneState != nil && !r.PaneState.IsAlive:
+		m["exitCode"] = fmt.Sprintf("%d", r.PaneState.ExitCode)
 	}
 	return m
 }

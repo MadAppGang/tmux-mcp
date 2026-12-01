@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -53,14 +54,34 @@ func requireZshPanes(t *testing.T) {
 	}
 }
 
-// markAgentUnslotted writes the mark an agent-owned pane with no slot carries:
-// the witness and owner "agent", and no @mcp_slot. It is the state a v1
-// split-pane pane, a duplicate-race loser and a split whose slot write failed
-// all leave behind.
+// markAgentUnslotted writes the marks an unslotted beside pane of a server
+// this test process starts directly carries: the witness, owner "agent", that
+// session and kind "beside", and no @mcp_slot. It is the state a duplicate-race
+// loser and a server that died before its claim leave behind.
 func markAgentUnslotted(t *testing.T, pane string) {
+	t.Helper()
+	markSessionPane(t, pane, directServerSession(t))
+}
+
+// markSessionPane writes every mark of an unslotted beside pane of the session
+// mark, in the order the server writes them.
+func markSessionPane(t *testing.T, pane, mark string) {
 	t.Helper()
 	tmuxExec(t, "set-option", "-p", "-t", pane, paneOptWitness, pane)
 	tmuxExec(t, "set-option", "-p", "-t", pane, paneOptOwner, ownerAgent)
+	tmuxExec(t, "set-option", "-p", "-t", pane, paneOptSession, mark)
+	tmuxExec(t, "set-option", "-p", "-t", pane, paneOptKind, string(paneBeside))
+}
+
+// directServerSession is the session mark of every server this test process
+// starts directly: its parent is this process.
+func directServerSession(t *testing.T) string {
+	t.Helper()
+	start, err := processStartValue(os.Getpid())
+	if err != nil {
+		t.Skipf("no process start value here: %v", err)
+	}
+	return fmt.Sprintf("%d.%s", os.Getpid(), start)
 }
 
 // mcpMarks reads the three registry options a pane carries, in witness, owner,

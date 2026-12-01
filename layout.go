@@ -81,13 +81,13 @@ func inDefaultMode() layoutOutcome { return layoutOutcome{Mode: layoutDefault, A
 // The sentences a caller can be given. None names a pane: the slot is the only
 // handle this contract has.
 const (
-	layoutVisibleOnlyText = "layout applies to visible slots"
-	layoutZoomedText      = "the window is zoomed, so no pane was moved or resized"
-	layoutTooSmallText    = "the window is %dx%d cells and cannot hold %s in the grid, so the panes were left where they are"
-	layoutCrampedText     = "the window is %dx%d cells, too small for %s in the grid; it was applied as far as it fits"
-	layoutFailedText      = "the grid could not be applied: %s"
-	layoutMissedText      = "the panes did not reach the grid's geometry within %d cells"
-	layoutNotStoredText   = "the window's layout mode could not be stored: %s"
+	layoutBesideOnlyText = "layout applies to slots beside the agent"
+	layoutZoomedText     = "the window is zoomed, so no pane was moved or resized"
+	layoutTooSmallText   = "the window is %dx%d cells and cannot hold %s in the grid, so the panes were left where they are"
+	layoutCrampedText    = "the window is %dx%d cells, too small for %s in the grid; it was applied as far as it fits"
+	layoutFailedText     = "the grid could not be applied: %s"
+	layoutMissedText     = "the panes did not reach the grid's geometry within %d cells"
+	layoutNotStoredText  = "the window's layout mode could not be stored: %s"
 )
 
 // slotCount is "1 slot", "4 slots".
@@ -119,16 +119,22 @@ func (h openHook) call(ctx context.Context, self paneRef, opened paneTarget) (pa
 // outcome in its response; only open-pane does, and only open-pane re-applies
 // the grid when it is handed a slot that already existed.
 //
-// An isolated slot has no place in a window, so a stated layout with
-// isolated:true is refused before anything is resolved, and nothing is
-// created. A stated layout that turns out to address an existing isolated slot
-// is refused once resolution has found it, which also creates nothing: finding
-// an existing slot is all resolution does then.
+// The grid is made of the slots beside the agent. An isolated slot has no
+// place in a window, and a window slot is a window of its own, so a stated
+// layout with either kind is refused before anything is resolved, and nothing
+// is created. A stated layout that turns out to address an existing isolated
+// or window slot is refused once resolution has found it, which also creates
+// nothing: finding an existing slot is all resolution does then. Opening
+// either kind reports the agent window's mode and moves nothing.
+//
+// label, when it is not empty, is shown with the slot number: as the name of a
+// window slot's window, or in the title of a beside slot's pane. A label for
+// an isolated slot is refused, for the reason a layout is: nobody sees it.
 func (s *slots) openSlot(
-	ctx context.Context, slot int, kind kindRequest, req layoutRequest, report bool,
+	ctx context.Context, slot int, kind kindRequest, req layoutRequest, report bool, label string,
 ) (paneTarget, layoutOutcome, error) {
-	if kind == kindIsolated && req != layoutUnstated {
-		return paneTarget{}, layoutOutcome{}, errors.New(layoutVisibleOnlyText)
+	if kind != kindUnstated && req != layoutUnstated {
+		return paneTarget{}, layoutOutcome{}, errors.New(layoutBesideOnlyText)
 	}
 	s.slotMu.Lock()
 	defer s.slotMu.Unlock()
@@ -136,7 +142,7 @@ func (s *slots) openSlot(
 	outcome := inDefaultMode()
 	refused := false
 	hook := func(ctx context.Context, self paneRef, opened paneTarget) (paneRef, bool) {
-		if opened.Isolated {
+		if opened.Isolated || opened.Window {
 			if req != layoutUnstated {
 				refused = true
 			} else if report && !self.empty() {
@@ -155,9 +161,36 @@ func (s *slots) openSlot(
 		return paneTarget{}, layoutOutcome{}, err
 	}
 	if refused {
-		return paneTarget{}, layoutOutcome{}, errors.New(layoutVisibleOnlyText)
+		return paneTarget{}, layoutOutcome{}, errors.New(layoutBesideOnlyText)
+	}
+	if label != "" {
+		if tgt.Isolated {
+			return paneTarget{}, layoutOutcome{}, errors.New(labelVisibleOnlyText)
+		}
+		s.applyLabelLocked(ctx, tgt, label)
 	}
 	return tgt, outcome, nil
+}
+
+// applyLabelLocked shows a label with a visible slot's number. A title write is
+// best effort, as every one is: a failed write leaves the old name, and the
+// slot works the same either way.
+func (s *slots) applyLabelLocked(ctx context.Context, tgt paneTarget, label string) {
+	if tgt.Window {
+		_ = s.b.SetWindowTitle(ctx, tgt.Ref, windowTitle(tgt.Slot, label))
+		return
+	}
+	_ = s.b.SetTitle(ctx, tgt.Ref, besideTitle(tgt.Slot, label))
+}
+
+// retitleForCommand names a window slot's window after the command a tool is
+// about to start in it. A beside slot keeps its title, and so does a window
+// the user has split or moved the pane out of; see SetWindowTitle.
+func (s *slots) retitleForCommand(ctx context.Context, tgt paneTarget, command string) {
+	if !tgt.Window {
+		return
+	}
+	_ = s.b.SetWindowTitle(ctx, tgt.Ref, windowTitle(tgt.Slot, titleText(command, commandTitleMax)))
 }
 
 // layoutForOpenLocked decides what one visible open does to the layout. The
@@ -229,11 +262,11 @@ func (s *slots) readGridLocked(ctx context.Context, self paneRef) (gridState, *l
 		out := inDefaultMode()
 		return gridState{}, &out
 	}
-	reg, err := s.b.Records(ctx, self)
+	reg, err := s.b.WindowRecords(ctx, self)
 	if err == nil {
 		var panes []paneInfo
 		if panes, err = s.b.Siblings(ctx, self); err == nil {
-			members, foreign := classifyWindow(self, panes, reg)
+			members, foreign := classifyWindow(self, s.session.mark(), panes, reg)
 			return gridState{win: win, panes: panes, members: members, foreign: foreign}, nil
 		}
 	}

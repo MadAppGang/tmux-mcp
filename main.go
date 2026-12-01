@@ -97,6 +97,10 @@ func main() {
 	sl := newSlots(backend)
 	sl.shell = *shellType
 
+	// The run directories of start-and-watch commands whose server is gone are
+	// removed now; this server's own go when it shuts down.
+	sweepRunDirs()
+
 	// Resource capabilities are NOT advertised: this server registers no
 	// resources. The two it used to serve were tmux://sessions and the
 	// tmux://pane/{paneId} template, and the template is a paneId in the
@@ -131,7 +135,9 @@ func main() {
 
 	registerAgentTools(s, sl, emitter)
 
-	if err := server.ServeStdio(s); err != nil {
+	err := server.ServeStdio(s)
+	sl.runs.dropAll()
+	if err != nil {
 		log.Fatalf("server error: %v", err)
 	}
 }

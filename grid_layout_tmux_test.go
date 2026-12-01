@@ -245,7 +245,9 @@ func TestGridTmuxDefaultPlacement(t *testing.T) {
 
 func TestGridTmuxRestartAndWindowScope(t *testing.T) {
 	c, self := agentPaneFixtureNamed(t, "enabled")
-	other, otherSelf := agentPaneFixtureNamed(t, "default")
+	// The other window's agent is another session, with a server of its own.
+	_, otherSelf := agentPaneFixtureNamed(t, "default")
+	other := startMCPClientUnder(t, []string{"TMUX_PANE=" + otherSelf})
 	gridOutcome(t, gridOpen(t, c, map[string]any{"slot": 1, "layout": "agent-grid"}), "agent-grid", true, "")
 	c.close()
 	restarted := newMCPClientInPane(t, self)
@@ -297,8 +299,8 @@ func TestGridTmuxIsolatedRefusal(t *testing.T) {
 					args["isolated"] = true
 				}
 				res := callTool(t, c, "open-pane", args)
-				if !res.IsError || res.text(t, "open-pane") != "layout applies to visible slots" {
-					t.Fatalf("isolated layout refusal=%+v, want exact visible-slots error", res)
+				if !res.IsError || res.text(t, "open-pane") != layoutBesideOnlyText {
+					t.Fatalf("isolated layout refusal=%+v, want exactly %q", res, layoutBesideOnlyText)
 				}
 				if after := gridTmuxRects(t, self); !reflect.DeepEqual(visible, after) {
 					t.Errorf("refused request changed visible panes: %v -> %v", visible, after)
@@ -557,7 +559,7 @@ func TestGridTmuxDeadAndGone(t *testing.T) {
 	gridAssertTmuxGrid(t, self, []int{1, 3, 4})
 
 	dead := slotPaneID(t, self, 1)
-	tmuxExec(t, "set-option", "-t", dead, "remain-on-exit", "on")
+	tmuxExec(t, "set-option", "-p", "-t", dead, "remain-on-exit", "on")
 	tmuxExec(t, "send-keys", "-t", dead, "exit", "Enter")
 	waitForPaneDead(t, dead)
 	gridOutcome(t, gridOpen(t, c, map[string]any{"slot": 5}), "agent-grid", true, "")

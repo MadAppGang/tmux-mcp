@@ -301,7 +301,7 @@ func TestKindIsFixed(t *testing.T) {
 	if !res.IsError {
 		t.Fatalf("open-pane({slot:3, isolated:true}) succeeded on a visible slot 3: %v", res)
 	}
-	if got, want := res.text(t, "open-pane"), fmt.Sprintf(kindIsVisibleText, 3); got != want {
+	if got, want := res.text(t, "open-pane"), fmt.Sprintf(kindIsBesideText, 3); got != want {
 		t.Errorf("the refusal reads %q, want exactly %q", got, want)
 	}
 
@@ -309,14 +309,13 @@ func TestKindIsFixed(t *testing.T) {
 	if !isolated.Isolated || !isolated.created() {
 		t.Fatalf("the fixture did not open an isolated slot 4: %+v", isolated)
 	}
-	// EXPLICIT false, not omission. This is the mirror the tri-state exists for:
-	// omitting the argument here has to succeed, and sending false has to fail.
-	res = callTool(t, c, "open-pane", map[string]any{"slot": 4, "isolated": false})
-	if !res.IsError {
-		t.Fatalf("open-pane({slot:4, isolated:false}) succeeded on an isolated slot 4: %v", res)
-	}
-	if got, want := res.text(t, "open-pane"), fmt.Sprintf(kindIsIsolatedText, 4); got != want {
-		t.Errorf("the refusal reads %q, want exactly %q", got, want)
+	// Only true states a kind. An explicit false is the slot addressed by its
+	// number, exactly as omission is, so a caller echoing isolated:false back
+	// reaches the isolated pane it already has.
+	falseKind := openedSlot(t, c, map[string]any{"slot": 4, "isolated": false})
+	if falseKind.created() || !falseKind.Isolated {
+		t.Errorf("open-pane({slot:4, isolated:false}) reported %+v, want the existing isolated pane "+
+			"with created:false", falseKind)
 	}
 
 	// The control, on both kinds.
@@ -638,11 +637,10 @@ func TestIsolatedNeverAdopts(t *testing.T) {
 	usersPane := newPaneRef(tmuxExec(t, "split-window", "-d", "-t", self.target(), "-P", "-F", "#{pane_id}"))
 	waitForClientPaneIdle(t, sl.b, usersPane)
 	ours := tmuxExec(t, "split-window", "-d", "-t", self.target(), "-P", "-F", "#{pane_id}")
-	tmuxExec(t, "set-option", "-p", "-t", ours, paneOptWitness, ours)
-	tmuxExec(t, "set-option", "-p", "-t", ours, paneOptOwner, ownerAgent)
+	markSessionPane(t, ours, sl.session.mark())
 	waitForClientPaneIdle(t, sl.b, newPaneRef(ours))
 
-	visible, err := sl.resolveHelper(ctx, 8, kindVisible)
+	visible, err := sl.resolveHelper(ctx, 8, kindUnstated)
 	if err != nil {
 		t.Fatalf("resolve visible slot 8: %v", err)
 	}
@@ -719,6 +717,7 @@ func TestVisibleDuplicateLoserSurvives(t *testing.T) {
 	first := newPaneRef(tmuxExec(t, "split-window", "-d", "-t", self.target(), "-P", "-F", "#{pane_id}"))
 	second := newPaneRef(tmuxExec(t, "split-window", "-d", "-t", self.target(), "-P", "-F", "#{pane_id}"))
 	for _, pane := range []paneRef{first, second} {
+		markSessionPane(t, pane.target(), sl.session.mark())
 		if err := sl.b.Claim(ctx, pane, ownerAgent, 5); err != nil {
 			t.Fatalf("claim %s as visible slot 5: %v", pane.target(), err)
 		}
@@ -728,7 +727,7 @@ func TestVisibleDuplicateLoserSurvives(t *testing.T) {
 		winner, loser = second, first
 	}
 
-	tgt, err := sl.resolveHelper(ctx, 5, kindVisible)
+	tgt, err := sl.resolveHelper(ctx, 5, kindUnstated)
 	if err != nil {
 		t.Fatalf("resolve visible slot 5: %v", err)
 	}
@@ -938,17 +937,19 @@ func TestNamespacePIDReadsOnlyNamesWeWrote(t *testing.T) {
 //
 // tmux cannot set several options atomically, so every PREFIX of the sequence is
 // a state a crashed or cancelled process can leave behind. The order is chosen
-// so that every prefix is INERT: resolution requires all three marks, so
-// witness-only and witness+owner steer nothing. The reverse order would publish
-// a slot marker on a pane of unknown ownership — and the teardown rule keys off
-// exactly that owner value to decide whether a pane may be killed or must merely
-// be released.
+// so that no prefix steers a later call into a pane: only the slot marker does
+// that, and it is last. Witness-only and witness+owner belong to no session;
+// with the session and the kind the pane is this session's unslotted pane,
+// which close-pane({slot:"all"}) sweeps. The reverse order would publish a slot
+// marker on a pane of unknown ownership — and the teardown rule keys off exactly
+// that owner value to decide whether a pane may be killed or must merely be
+// released.
 //
 // The whole slice is asserted, not its ends: an assertion on the first and last
-// elements passes with the middle pair swapped, and passes with a fourth mark
-// inserted anywhere between them.
+// elements passes with the middle swapped, and passes with a mark inserted
+// anywhere between them.
 func TestMarkWriteOrder(t *testing.T) {
-	want := []string{paneOptWitness, paneOptOwner, paneOptSlot}
+	want := []string{paneOptWitness, paneOptOwner, paneOptSession, paneOptKind, paneOptAgent, paneOptSlot}
 	if !slices.Equal(markOrder, want) {
 		t.Fatalf("markOrder is %v, want exactly %v", markOrder, want)
 	}
@@ -1043,7 +1044,7 @@ func TestEveryPrefixOfAClaimIsInert(t *testing.T) {
 		tmuxExec(t, append([]string{"set-option", "-p", "-t", pane.target()},
 			markOrder[i-1], valueForMark(t, markOrder[i-1], pane, 4))...)
 
-		reg, err := sl.b.Records(ctx, self)
+		reg, err := sl.b.WindowRecords(ctx, self)
 		if err != nil {
 			t.Fatalf("read the registry after writing %v: %v", prefix, err)
 		}
@@ -1058,7 +1059,7 @@ func TestEveryPrefixOfAClaimIsInert(t *testing.T) {
 	// And the complete claim IS visible, so the assertions above are about
 	// prefixes rather than about a registry that reports nothing.
 	tmuxExec(t, "set-option", "-p", "-t", pane.target(), paneOptSlot, "4")
-	reg, err := sl.b.Records(ctx, self)
+	reg, err := sl.b.WindowRecords(ctx, self)
 	if err != nil {
 		t.Fatalf("read the registry after the complete claim: %v", err)
 	}
@@ -1077,6 +1078,12 @@ func valueForMark(t *testing.T, mark string, pane paneRef, slot int) string {
 		return pane.target()
 	case paneOptOwner:
 		return ownerAgent
+	case paneOptSession:
+		return "1.2"
+	case paneOptKind:
+		return string(paneBeside)
+	case paneOptAgent:
+		return "%0"
 	case paneOptSlot:
 		return fmt.Sprint(slot)
 	}

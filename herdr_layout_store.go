@@ -88,6 +88,17 @@ func (r *herdrLayoutStore) read() (herdrLayoutFile, error) {
 
 // update applies change under the lock and writes the result.
 func (r *herdrLayoutStore) update(change func(*herdrLayoutFile)) error {
+	return r.updatePruned(nil, change)
+}
+
+// updatePruned is update for a writer that also drops every record herdr no
+// longer confirms. The pane list is taken by snapshot once the lock is held,
+// for the reason validFrom gives: a list taken before the lock can predate a
+// helper another server has just stamped, and pruning against it would
+// delete that stamp. A nil snapshot prunes nothing.
+func (r *herdrLayoutStore) updatePruned(
+	snapshot func() (map[string]string, error), change func(*herdrLayoutFile),
+) error {
 	if r == nil {
 		return errNoLayoutStore
 	}
@@ -101,6 +112,13 @@ func (r *herdrLayoutStore) update(change func(*herdrLayoutFile)) error {
 	file, err := r.load()
 	if err != nil {
 		return err
+	}
+	if snapshot != nil {
+		live, err := snapshot()
+		if err != nil {
+			return err
+		}
+		file.prune(live)
 	}
 	change(&file)
 	file.Version = herdrLayoutVersion

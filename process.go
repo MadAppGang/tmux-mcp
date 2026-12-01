@@ -43,10 +43,21 @@ type PaneState struct {
 	EditorOff bool `json:"-"`
 }
 
+// ttyOfPIDHook, when set, replaces the tty path every backend found for a
+// pane's shell, and an error from it leaves the probe unanswered. It is a test
+// seam, nil in production.
+var ttyOfPIDHook func(pid int) (string, error)
+
 // fillInputState probes the pane's tty and records what it found. Each backend
 // supplies the path its own way; the probe and its meaning are the same for
 // all of them. A failed probe leaves InputKnown false.
 func fillInputState(state *PaneState, tty string) {
+	if ttyOfPIDHook != nil && state != nil {
+		var err error
+		if tty, err = ttyOfPIDHook(state.PanePID); err != nil {
+			return
+		}
+	}
 	if state == nil || tty == "" {
 		return
 	}
@@ -222,3 +233,7 @@ func foregroundOfGroup(members []procInfo, pgid int) (pid int, comm string) {
 	}
 	return pid, comm
 }
+
+// errStartUnsupported is what processStartValue returns on a platform where a
+// process's start time cannot be read.
+var errStartUnsupported = errors.New("process start time lookup is unsupported on this platform")

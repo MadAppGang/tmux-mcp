@@ -40,3 +40,9 @@ func fillPaneState(_ context.Context, state *PaneState) error {
 func processUIDs(_ int) (real, effective int, err error) {
 	return -1, -1, errUIDUnsupported
 }
+
+// processStartValue is unimplemented off Linux and macOS. Its error leaves the
+// agent session unknown, so visible slots are refused and isolated ones work.
+func processStartValue(_ int) (string, error) {
+	return "", errStartUnsupported
+}

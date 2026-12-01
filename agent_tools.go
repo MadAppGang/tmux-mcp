@@ -87,9 +87,16 @@ type closedPane struct {
 type slotListing struct {
 	Slot          int    `json:"slot"`
 	Isolated      bool   `json:"isolated"`
+	Window        bool   `json:"window"`
 	Origin        string `json:"origin"` // "created" | "adopted"
 	ForegroundCmd string `json:"foregroundCmd"`
 	IsAlive       bool   `json:"isAlive"`
+}
+
+// sentKeys is send-keys' response: the slot, and what became of the Enter.
+type sentKeys struct {
+	slotResolution
+	Submit string `json:"submit"` // "none" | "sent" | "confirmed" | "unconfirmed"
 }
 
 // watchResultToToolResult serialises a WatchResult into a CallToolResult.
@@ -108,15 +115,21 @@ func registerSendKeys(s *server.MCPServer, sl *slots) {
 		// The pane comes from this server, never from the user: a shell the user
 		// opened is never taken over, however idle it looks. A pane this call
 		// opens is not typed into until its shell is reading; literal text typed
-		// at a line editor is checked, and the call fails rather than reporting
-		// success for text the shell did not take. Named keys, and anything sent
-		// to a busy pane, go straight through — see sendValidated.
+		// at a line editor is checked, and the call fails only for a line it can
+		// prove was never read. Named keys, and anything sent to a busy pane, go
+		// straight through — see sendValidated.
 		mcp.WithDescription("Send keystrokes to a helper pane. By default the input is literal "+
 			"text. The pane is helper slot 1 unless you name another one — it is CREATED beside "+
 			"the agent if it does not exist yet, and it is never the agent's own pane or one the "+
 			"user opened. A new pane is not typed into until its shell is ready, and text "+
-			"typed at a shell prompt is checked: the call fails if the shell did not take it. "+
-			"Key names (literal: false) are always sent at once, so C-c reaches a busy pane."),
+			"typed at a shell prompt is checked: the call fails only when the shell provably "+
+			"never read a line sent without Enter. Key names (literal: false) are always sent "+
+			"at once, so C-c reaches a busy pane. The result's submit says what became of the "+
+			"Enter: \"none\" when enter was false; \"sent\" when the keys went to something other "+
+			"than the pane's shell at its prompt (a REPL, a TUI, ssh, a busy shell) or were key "+
+			"names; \"confirmed\" when the shell showed it accepted the line; \"unconfirmed\" when "+
+			"it showed nothing either way. unconfirmed is not an error and the line may have run: "+
+			"read the slot with capture-pane before sending it again."),
 		mcp.WithString("keys",
 			mcp.Required(),
 			mcp.Description("Keys to send"),
@@ -131,6 +144,7 @@ func registerSendKeys(s *server.MCPServer, sl *slots) {
 		),
 		slotProperty(),
 		isolatedProperty(),
+		windowProperty(),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		// keys is validated before the pane is resolved, and the order matters:
 		// resolution can CREATE a pane, and a call that is going to be rejected
@@ -145,11 +159,19 @@ func registerSendKeys(s *server.MCPServer, sl *slots) {
 		}
 		literal := req.GetBool("literal", true)
 		enter := req.GetBool("enter", false)
-		if err := sl.sendValidated(ctx, tgt.Ref, keys, literal, enter); err != nil {
+		submit, err := sl.sendValidated(ctx, tgt.Ref, keys, literal, enter)
+		if err != nil {
 			return mcp.NewToolResultErrorFromErr("failed to send keys",
 				fmt.Errorf("slot %d: %w", tgt.Slot, err)), nil
 		}
-		return jsonResult(slotResolution{Slot: tgt.Slot, Created: creating(tgt.Created)})
+		res, err := jsonResult(sentKeys{
+			slotResolution: slotResolution{Slot: tgt.Slot, Created: creating(tgt.Created)},
+			Submit:         submit,
+		})
+		if err == nil && res != nil && !res.IsError && submit == submitUnconfirmed {
+			res.Content = append(res.Content, mcp.NewTextContent(unconfirmedSubmitNote))
+		}
+		return res, err
 	})
 }
 
@@ -170,10 +192,11 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 			mcp.Description("Regex matching the REPL prompt (e.g. \">>> \", \"\\\\$ \", \"postgres=#\")"),
 		),
 		mcp.WithNumber("timeout",
-			mcp.Description("Seconds to wait for prompt to reappear (default 10)"),
+			mcp.Description("Seconds to wait for prompt to reappear (default 10; "+waitDescription()+")"),
 		),
 		slotProperty(),
 		isolatedProperty(),
+		windowProperty(),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		// Every required argument is validated, and the prompt regex compiled,
 		// before the pane is resolved: resolution can create a pane, and a call
@@ -186,7 +209,10 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		timeoutSecs := req.GetInt("timeout", 10)
+		timeoutSecs, clamped, err := parseWait(req, "timeout", 10)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 
 		promptRe, err := regexp.Compile(promptStr)
 		if err != nil {
@@ -201,7 +227,7 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 		res := slotResolution{Slot: tgt.Slot, Created: creating(tgt.Created)}
 
 		// Capture baseline content before sending input.
-		baseline, _ := sl.b.Capture(ctx, pane, 0, false)
+		baseline, _ := pollCapture(ctx, sl.b, pane)
 
 		// Record the initial foreground command BEFORE sending input
 		// so we can detect REPL exit (foreground command change).
@@ -213,9 +239,16 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 
 		// Send the input with Enter. Into a running REPL this passes straight
 		// through; into a shell it is validated like any other typed line.
-		if err := sl.sendValidated(ctx, pane, input, true, true); err != nil {
+		if _, err := sl.sendValidated(ctx, pane, input, true, true); err != nil {
 			return mcp.NewToolResultErrorFromErr("failed to send input",
 				fmt.Errorf("slot %d: %w", tgt.Slot, err)), nil
+		}
+
+		// Every return after this point carries the clamp note when the
+		// timeout was cut down.
+		answer := func(r replResult) (*mcp.CallToolResult, error) {
+			out, err := jsonResult(r)
+			return withClampNote(out, err, "timeout", clamped)
 		}
 
 		deadline := time.Now().Add(time.Duration(timeoutSecs) * time.Second)
@@ -228,12 +261,21 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 			case <-ctx.Done():
 				return mcp.NewToolResultError("context cancelled waiting for REPL prompt"), nil
 			case tick := <-ticker.C:
-				output, err := sl.b.Capture(ctx, pane, 0, false)
+				// The deadline comes first, before any capture: a capture
+				// that keeps failing continues the loop, and must not keep
+				// it running past the deadline.
+				if tick.After(deadline) {
+					return answer(replResult{
+						slotResolution: res,
+						Output:         fmt.Sprintf("[timeout after %ds]\n%s", timeoutSecs, lastNewContent),
+					})
+				}
+				output, err := pollCapture(ctx, sl.b, pane)
 				if err != nil {
 					// Pane may have been destroyed — check if process exited.
 					paneState, _ := sl.b.Foreground(ctx, pane)
 					if paneState != nil && !paneState.IsAlive {
-						return jsonResult(replResult{
+						return answer(replResult{
 							slotResolution: res,
 							Output:         lastNewContent,
 							Exited:         true,
@@ -250,7 +292,7 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 					if promptRe.MatchString(contentLines[i]) {
 						// Found the prompt at line i. Return everything before it.
 						result := strings.TrimSpace(strings.Join(contentLines[:i], "\n"))
-						return jsonResult(replResult{
+						return answer(replResult{
 							slotResolution: res,
 							Output:         result,
 						})
@@ -261,20 +303,12 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 				paneState, _ := sl.b.Foreground(ctx, pane)
 				if paneState != nil {
 					if !paneState.IsAlive || (initialCmd != "" && paneState.ForegroundCmd != initialCmd) {
-						return jsonResult(replResult{
+						return answer(replResult{
 							slotResolution: res,
 							Output:         strings.TrimSpace(newContent),
 							Exited:         true,
 						})
 					}
-				}
-
-				if tick.After(deadline) {
-					// Return whatever we have with a timeout note.
-					return jsonResult(replResult{
-						slotResolution: res,
-						Output:         fmt.Sprintf("[timeout after %ds]\n%s", timeoutSecs, newContent),
-					})
 				}
 			}
 		}
@@ -300,14 +334,20 @@ func registerExecuteCommand(s *server.MCPServer, sl *slots) {
 		),
 		mcp.WithNumber("timeoutSeconds",
 			mcp.Description("Maximum seconds to wait for the command to complete before returning "+
-				"with timedOut:true and partial output (default: no timeout)"),
+				fmt.Sprintf("with timedOut:true and partial output (default %d; ", maxWaitSeconds)+
+				waitDescription()+")"),
 		),
 		slotProperty(),
 		isolatedProperty(),
+		windowProperty(),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		// command first: resolution can create a pane, and a call that will be
 		// rejected for a missing argument must not leave a split behind.
 		command, err := req.RequireString("command")
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		timeoutSecs, clamped, err := parseWait(req, "timeoutSeconds", maxWaitSeconds)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -320,31 +360,30 @@ func registerExecuteCommand(s *server.MCPServer, sl *slots) {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 
-		// Apply per-call timeout if provided. It is applied after resolution so
-		// that it bounds the command, as it always has, rather than the pane
-		// creation that may precede it.
-		timeoutSecs := req.GetInt("timeoutSeconds", 0)
-		if timeoutSecs > 0 {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, time.Duration(timeoutSecs)*time.Second)
-			defer cancel()
-		}
+		// The timeout is applied after resolution so that it bounds the
+		// command, as it always has, rather than the pane creation that may
+		// precede it.
+		ctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSecs)*time.Second)
+		defer cancel()
 
 		if ephemeral {
-			return runOneShot(ctx, sl, command)
+			res, err := runOneShot(ctx, sl, command)
+			return withClampNote(res, err, "timeoutSeconds", clamped)
 		}
 
+		sl.retitleForCommand(ctx, tgt, command)
 		outcome, err := sl.execInPane(ctx, tgt.Ref, command)
 		if err != nil {
 			return mcp.NewToolResultErrorFromErr("failed to execute command",
 				fmt.Errorf("slot %d: %w", tgt.Slot, err)), nil
 		}
-		return execToolResult(execResult{
+		res, err := execToolResult(execResult{
 			slotResolution: slotResolution{Slot: tgt.Slot, Created: creating(tgt.Created)},
 			Output:         outcome.Output,
 			ExitCode:       outcome.ExitCode,
 			TimedOut:       outcome.TimedOut,
 		}, outcome)
+		return withClampNote(res, err, "timeoutSeconds", clamped)
 	})
 }
 
@@ -442,17 +481,26 @@ func execToolResult(v any, outcome *execOutcome) (*mcp.CallToolResult, error) {
 func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitter) {
 	addAgenticTool(s, mcp.NewTool("start-and-watch",
 		mcp.WithDescription("Start a command in a helper pane and monitor its output. Blocks until "+
-			"a readiness pattern matches, a named trigger fires, or the timeout expires. With no "+
-			"slot the command starts in helper slot 1, a reusable pane beside the agent in the "+
-			"user's own window — so a dev server started here stays visible and can be watched "+
-			"again later."),
+			"the readiness pattern matches, a trigger fires, or the timeout expires; pattern is "+
+			"optional, and with none the watch ends on its triggers (by default when the command "+
+			"exits or prints an error). With no slot the command starts in helper slot 1, a "+
+			"reusable pane beside the agent in the user's own window — so a dev server started "+
+			"here stays visible and can be watched again later. At a shell prompt the command "+
+			"runs in a subshell (under fish, in a child fish), so cd, export, source "+
+			".venv/bin/activate or nvm use do not persist into later commands in the slot; to "+
+			"change the slot's shell itself, use send-keys. The result's exitStatus is \"exited\" "+
+			"with the command's exitCode once it has ended, \"running\" while it runs, and "+
+			"\"unknown\" when the server cannot know, for example when the command was typed into "+
+			"a program other than the pane's shell; exitCode is null unless exitStatus is "+
+			"\"exited\", and it is never a guessed 0. exitStatus and exitCode describe the command "+
+			"that the latest start-and-watch started in the slot; they say nothing about a command "+
+			"the user typed later, or about input sent with send-keys."),
 		mcp.WithString("command",
 			mcp.Required(),
 			mcp.Description("Command to start (e.g. \"npm run dev\")"),
 		),
 		mcp.WithString("pattern",
-			mcp.Required(),
-			mcp.Description("Regex pattern indicating readiness (e.g. \"listening on|ready in|compiled successfully\"). This is the primary trigger."),
+			mcp.Description("Optional regex indicating readiness (e.g. \"listening on|ready in|compiled successfully\"). With no pattern the watch ends on its triggers."),
 		),
 		mcp.WithString("mode",
 			mcp.Description("Notification preset: quick (0.5s poll/1s or 10 lines), medium (1s poll/5s or 40 lines), slow (2s poll/30s or 100 lines), line (200ms poll/1 line), bunch (500ms poll/10 lines), screen (1s poll/40 lines). Default: quick"),
@@ -462,27 +510,30 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 			mcp.Description("Additional comma-separated trigger names beyond the readiness pattern. Options: exit, shell, user_input, error, bell, idle:N, pattern:REGEX. Default: \"exit,error\""),
 		),
 		mcp.WithNumber("timeout",
-			mcp.Description("Max seconds to watch before giving up (default 60)"),
+			mcp.Description("Max seconds to watch before giving up (default 60; "+waitDescription()+")"),
 		),
 		slotProperty(),
 		isolatedProperty(),
+		windowProperty(),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		command, err := req.RequireString("command")
 		if err != nil {
 			return nil, err
 		}
-		patternStr, err := req.RequireString("pattern")
-		if err != nil {
-			return nil, err
-		}
+		patternStr := req.GetString("pattern", "")
 
 		modeName := req.GetString("mode", "quick")
 		triggerSpec := req.GetString("triggers", "exit,error")
-		timeoutSecs := req.GetInt("timeout", 60)
-
-		re, err := regexp.Compile(patternStr)
+		wait, err := parseWatchWait(req, "timeout", 60)
 		if err != nil {
-			return nil, fmt.Errorf("invalid pattern %q: %w", patternStr, err)
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+
+		var re *regexp.Regexp
+		if patternStr != "" {
+			if re, err = regexp.Compile(patternStr); err != nil {
+				return nil, fmt.Errorf("invalid pattern %q: %w", patternStr, err)
+			}
 		}
 
 		// Resolution failures are reported as tool errors rather than as the
@@ -497,9 +548,11 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 
 		mode := resolveMode(modeName)
 
-		// Build the trigger list: readiness pattern is always first.
-		triggers := []Trigger{
-			{
+		// Build the trigger list: the readiness pattern, when there is one, is
+		// first.
+		var triggers []Trigger
+		if re != nil {
+			triggers = append(triggers, Trigger{
 				Name: "pattern:" + patternStr,
 				Check: func(_ context.Context, ms *MonitorState) (bool, string) {
 					for _, line := range ms.NewLines {
@@ -509,7 +562,7 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 					}
 					return false, ""
 				},
-			},
+			})
 		}
 		// Append additional triggers.
 		triggers = append(triggers, parseTriggers(triggerSpec, sl.b)...)
@@ -522,19 +575,21 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 		// pattern, and reported as a timeout despite having succeeded.
 		baseline, _ := sl.b.Capture(ctx, pane, 0, false)
 
-		if err := sl.sendValidated(ctx, pane, command, true, true); err != nil {
+		sl.retitleForCommand(ctx, tgt, command)
+		echoes, err := sl.startCommand(ctx, tgt, command)
+		if err != nil {
 			return nil, fmt.Errorf("failed to send command: slot %d: %w", tgt.Slot, err)
 		}
 
-		// Passing the command lets the monitor drop the shell's echo of it, which
-		// would otherwise be the first line of new output and would be matched by
-		// the error and pattern triggers. See dropEcho.
+		// Passing the echoes lets the monitor drop the shell's echo of what was
+		// typed, which would otherwise be the first line of new output and would
+		// be matched by the error and pattern triggers. See dropEcho.
 		//
 		// This is a CREATING tool, so created is non-nil, and it goes in here
 		// rather than being assigned to the result afterwards — see
 		// monitorPaneFrom, where Emit fires before this function returns.
-		result, err := monitorPaneFrom(ctx, s, sl.b, tgt, creating(tgt.Created), &baseline, command,
-			mode, triggers, timeoutSecs, emitter)
+		result, err := monitorPaneFrom(ctx, s, sl.b, tgt, creating(tgt.Created), &baseline, echoes,
+			sl.watchRun(tgt), mode, triggers, wait, emitter)
 		if err != nil {
 			return nil, err
 		}
@@ -567,6 +622,7 @@ func registerWriteToDisplay(s *server.MCPServer, sl *slots) {
 		),
 		slotProperty(),
 		isolatedProperty(),
+		windowProperty(),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		// text is validated before the pane is resolved, and the order matters:
 		// resolution can CREATE a pane, and a call that is going to be rejected
@@ -589,7 +645,7 @@ func registerWriteToDisplay(s *server.MCPServer, sl *slots) {
 			}
 		}
 
-		if err := sl.sendValidated(ctx, tgt.Ref, text, true, false); err != nil {
+		if _, err := sl.sendValidated(ctx, tgt.Ref, text, true, false); err != nil {
 			return mcp.NewToolResultErrorFromErr("failed to write to display",
 				fmt.Errorf("slot %d: %w", tgt.Slot, err)), nil
 		}
@@ -726,18 +782,23 @@ func registerOpenPane(s *server.MCPServer, sl *slots) {
 		// decides the placement — beside the agent for slot 1, stacked under it
 		// for slot 2, and so on. A caller cannot ask for a layout it is not
 		// looking at.
-		mcp.WithDescription("Get a pane to work in, beside the agent, in the window the user is "+
-			"already looking at. With no arguments it returns helper slot 1, creating it if "+
-			"needed; slot:2, slot:3 … give further panes. Repeated calls for the same slot return "+
-			"the SAME pane (created:false), so a process started there is still there next time. "+
-			"With isolated:true the pane is opened where nobody can see it instead. "+
-			"layout:\"agent-grid\" lays the agent's visible slots out as a grid beside it and keeps "+
-			"it that way after every open and close; the response's layout is the window's mode, "+
-			"and layoutApplied:false comes with layoutDetail saying why the grid was not applied. "+
-			"The slot still opens either way."),
+		mcp.WithDescription("Get a pane to work in. A slot is one of three kinds: beside the agent, "+
+			"in the window the user is already looking at (the default); in a window of its own "+
+			"(window:true: a new window in the user's terminal session, or a new tab under herdr, "+
+			"named agent:N, without moving the user's focus); or isolated, where nobody can see it "+
+			"(isolated:true). With no arguments it returns helper slot 1, creating it if needed; "+
+			"slot:2, slot:3 … give further panes. Repeated calls for the same slot return the SAME "+
+			"pane (created:false), so a process started there is still there next time; isolated "+
+			"and window in the response say which kind it is. label names the slot on screen. "+
+			"layout:\"agent-grid\" lays the agent's slots beside it out as a grid and keeps it that "+
+			"way after every open and close; the response's layout is the window's mode, and "+
+			"layoutApplied:false comes with layoutDetail saying why the grid was not applied. The "+
+			"slot still opens either way."),
 		slotProperty(),
 		isolatedProperty(),
+		windowProperty(),
 		layoutProperty(),
+		labelProperty(),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		tgt, outcome, err := sl.resolveSlotWithLayout(ctx, req)
 		if err != nil {
@@ -746,6 +807,7 @@ func registerOpenPane(s *server.MCPServer, sl *slots) {
 		return jsonResult(openedPane{
 			slotResolution: slotResolution{Slot: tgt.Slot, Created: creating(tgt.Created)},
 			Isolated:       tgt.Isolated,
+			Window:         tgt.Window,
 			Layout:         string(outcome.Mode),
 			LayoutApplied:  outcome.Applied,
 			LayoutDetail:   outcome.Detail,
@@ -791,6 +853,18 @@ func registerCapturePane(s *server.MCPServer, sl *slots) {
 		}
 		lines := req.GetInt("lines", 0)
 		colors := req.GetBool("colors", false)
+		// A full-screen program draws on the alternate screen, which keeps no
+		// history. tmux still returns the history of the screen underneath
+		// for a read that asks for lines above, so the shell's old output
+		// would come back mixed with the program's screen as if both were
+		// showing. The program's screen alone is read instead, and the result
+		// says why the history is missing.
+		alternate := false
+		if lines > 0 {
+			if on, err := sl.b.AlternateScreen(ctx, tgt.Ref); err == nil && on {
+				alternate, lines = true, 0
+			}
+		}
 		content, err := sl.b.Capture(ctx, tgt.Ref, lines, colors)
 		if err != nil {
 			return mcp.NewToolResultErrorFromErr("failed to capture pane", err), nil
@@ -804,9 +878,18 @@ func registerCapturePane(s *server.MCPServer, sl *slots) {
 		// See slotContent.
 		res := mcp.NewToolResultText(content)
 		res.StructuredContent = slotContent{Slot: tgt.Slot, Content: content}
+		if alternate {
+			res.Content = append(res.Content, mcp.NewTextContent(fmt.Sprintf(alternateScreenNote, tgt.Slot)))
+		}
 		return res, nil
 	})
 }
+
+// alternateScreenNote rides beside a capture that asked for history while the
+// slot showed a full-screen program.
+const alternateScreenNote = "slot %d is showing a full-screen program on its alternate screen, " +
+	"which has no history, so this is the program's screen only; the lines of history asked for " +
+	"belong to the shell underneath and were left out"
 
 // ---- screenshot-pane ----
 
@@ -891,7 +974,9 @@ func registerWatchPane(s *server.MCPServer, sl *slots, emitter *ChannelEmitter) 
 		mcp.WithDescription("Monitor a helper pane using smart triggers. Blocks until a trigger "+
 			"fires or the timeout expires. With no slot it watches helper slot 1, which is where "+
 			"start-and-watch and execute-command run by default. Watching a slot that has not been "+
-			"opened is an error: use start-and-watch to open one and watch it in a single call."),
+			"opened is an error: use start-and-watch to open one and watch it in a single call. "+
+			"The result's exitStatus and exitCode are as start-and-watch describes them: they "+
+			"describe the command that the latest start-and-watch started in the slot."),
 		mcp.WithString("mode",
 			mcp.Description("Notification preset: quick (0.5s poll/1s or 10 lines), medium (1s poll/5s or 40 lines), slow (2s poll/30s or 100 lines), line (200ms poll/1 line), bunch (500ms poll/10 lines), screen (1s poll/40 lines). Default: medium"),
 			mcp.Enum("quick", "medium", "slow", "line", "bunch", "screen"),
@@ -900,7 +985,7 @@ func registerWatchPane(s *server.MCPServer, sl *slots, emitter *ChannelEmitter) 
 			mcp.Description("Comma-separated trigger names. Options: exit, shell, user_input, error, bell, idle:N (N seconds), pattern:REGEX. Default: \"exit,user_input,error\""),
 		),
 		mcp.WithNumber("timeout",
-			mcp.Description("Max seconds to watch before giving up (default 60)"),
+			mcp.Description("Max seconds to watch before giving up (default 60; "+waitDescription()+")"),
 		),
 		slotProperty(),
 		// No readOnlyHint: see capture-pane.
@@ -912,7 +997,10 @@ func registerWatchPane(s *server.MCPServer, sl *slots, emitter *ChannelEmitter) 
 
 		modeName := req.GetString("mode", "medium")
 		triggerSpec := req.GetString("triggers", "")
-		timeoutSecs := req.GetInt("timeout", 60)
+		wait, err := parseWatchWait(req, "timeout", 60)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 
 		mode := resolveMode(modeName)
 		triggers := parseTriggers(triggerSpec, sl.b)
@@ -920,7 +1008,7 @@ func registerWatchPane(s *server.MCPServer, sl *slots, emitter *ChannelEmitter) 
 		// created is nil: this is a READING tool, and a field that is
 		// structurally always false would teach the model that a read might
 		// create. The key is absent from the response entirely.
-		result, err := monitorPane(ctx, s, sl.b, tgt, mode, triggers, timeoutSecs, emitter)
+		result, err := monitorPane(ctx, s, sl.b, tgt, mode, triggers, wait, emitter, sl.watchRun(tgt))
 		if err != nil {
 			return nil, err
 		}
@@ -952,8 +1040,9 @@ func registerClosePane(s *server.MCPServer, sl *slots) {
 		mcp.WithDescription("Close a helper pane the agent is finished with. Panes this server "+
 			"created are killed; a pane the user opened is never killed — it is interrupted (C-c) "+
 			"and released. With no arguments it closes helper slot 1; slot:\"all\" "+
-			"closes every helper pane this server opened, visible and isolated alike. Closing a "+
-			"slot that was never opened is not an error."),
+			"closes every slot this agent session holds, of every kind: beside the agent, in a "+
+			"window of its own, and isolated. A window slot's window goes with it unless the user "+
+			"opened a pane there too. Closing a slot that was never opened is not an error."),
 		closeSlotProperty(),
 		mcp.WithDestructiveHintAnnotation(true),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -981,11 +1070,13 @@ func registerClosePane(s *server.MCPServer, sl *slots) {
 
 func registerListSlots(s *server.MCPServer, sl *slots) {
 	addAgenticTool(s, mcp.NewTool("list-slots",
-		mcp.WithDescription("List the helper slots this agent has open, with what is running in "+
-			"each. origin is \"created\" for a pane this server opened and \"adopted\" for a "+
-			"shell of the user's that an earlier version took over, and isolated tells the panes nobody can "+
-			"see from the ones beside the user. Panes belonging to other agents, and the user's "+
-			"own panes, are not listed — this is what THIS agent has, not what is on screen."),
+		mcp.WithDescription("List the helper slots this agent session has open, with what is "+
+			"running in each. origin is \"created\" for a pane this server opened and \"adopted\" "+
+			"for a shell of the user's that an earlier version took over; isolated marks the panes "+
+			"nobody can see, window the slots in a window of their own, and a slot with neither is "+
+			"beside the agent. Only this session's slots are listed: panes belonging to other "+
+			"agents or earlier sessions, and the user's own panes, are not — this is what THIS "+
+			"agent has, not what is on screen."),
 		// No readOnlyHint, and here the reason is not the one capture-pane gives.
 		// Reading the registry is mildly MUTATING by design: it clears a stale
 		// slot marker off this server's own pane and heals duplicate claims,

@@ -204,7 +204,7 @@ func TestReclaimedPaneThatFailsIsUnslotted(t *testing.T) {
 	requireZshPanes(t)
 	left := rawSplit(t, self.target(), "-h")
 	waitForIdleZsh(t, left)
-	markAgentUnslotted(t, left)
+	markSessionPane(t, left, sl.session.mark())
 	sl.b = &keysRefused{Backend: sl.b}
 
 	if _, err := sl.resolveHelper(context.Background(), slotDefault, kindUnstated); err == nil {

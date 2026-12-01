@@ -133,3 +133,19 @@ func isWaitingForInputLinux(pid int) bool {
 
 	return false
 }
+
+// processStartValue is when a process started, as the kernel records it:
+// field 22 of /proc/<pid>/stat, in clock ticks since boot. It is returned raw
+// and only ever compared, so neither the boot time nor the tick rate is
+// needed.
+func processStartValue(pid int) (string, error) {
+	proc, err := procfs.NewProc(pid)
+	if err != nil {
+		return "", fmt.Errorf("open proc %d: %w", pid, err)
+	}
+	stat, err := proc.Stat()
+	if err != nil {
+		return "", fmt.Errorf("read proc stat %d: %w", pid, err)
+	}
+	return strconv.FormatUint(stat.Starttime, 10), nil
+}

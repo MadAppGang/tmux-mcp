@@ -154,25 +154,34 @@ func splitEvenly(total, parts, gap int) []int {
 // caller, and none names a pane: the slot is the only handle this contract has,
 // and these panes are by definition not slots of the caller's.
 const (
-	foreignUserPane    = "the window holds a pane the user opened, so no pane was moved or resized"
-	foreignAdoptedPane = "the window holds a pane the user opened that an earlier version took over as a slot, so no pane was moved or resized"
-	foreignOtherAgent  = "the window holds another agent's helper pane, so no pane was moved or resized"
-	foreignUnstamped   = "the window holds a helper pane that does not record which agent opened it, so no pane was moved or resized"
-	foreignUnslotted   = "the window holds a helper pane that no slot names, so no pane was moved or resized"
+	foreignUserPane     = "the window holds a pane the user opened, so no pane was moved or resized"
+	foreignAdoptedPane  = "the window holds a pane the user opened that an earlier version took over as a slot, so no pane was moved or resized"
+	foreignOtherAgent   = "the window holds another agent's helper pane, so no pane was moved or resized"
+	foreignUnstamped    = "the window holds a helper pane that does not record which agent opened it, so no pane was moved or resized"
+	foreignUnslotted    = "the window holds a helper pane that no slot names, so no pane was moved or resized"
+	foreignWindowSlot   = "the window holds a window slot that was moved into it, so no pane was moved or resized"
+	foreignEndedSession = "a slot left by an earlier session is in this window; close it"
 )
 
 // foreignPriority orders the reasons when a window holds several kinds of
 // foreign pane, so the answer is the same on every call. The user's own pane
 // comes first: it is the one a caller most needs to hear about.
+//
+// Every reason classifyWindow can find must be in this list: a reason missing
+// from it is never returned, and the window would read as holding no foreign
+// pane at all.
 var foreignPriority = []string{
-	foreignUserPane, foreignAdoptedPane, foreignOtherAgent, foreignUnstamped, foreignUnslotted,
+	foreignUserPane, foreignAdoptedPane, foreignOtherAgent, foreignEndedSession,
+	foreignWindowSlot, foreignUnstamped, foreignUnslotted,
 }
 
 // classifyWindow sorts the panes in the agent's window into the slots the grid
 // lays out (members) and the reason it must not, if there is one.
 //
-// A member is a pane this server family created (owner agent), that holds a
-// slot, and whose record says this agent opened it. Everything else in the
+// A member is a beside slot this agent session holds in the window: a pane
+// this server family created (owner agent), opened as a beside slot, that holds
+// a slot, whose record says this agent's pane opened it, and whose session mark
+// is mine — this session's. Everything else in the
 // window except the agent's own pane is foreign, and one foreign pane is enough
 // to leave the whole window alone: a layout is set for the whole tree at once,
 // so applying it would move that pane too.
@@ -185,13 +194,19 @@ var foreignPriority = []string{
 // says the pane is this agent's. Treating it as this agent's would let one agent
 // resize another's helpers, which the grid must never do.
 //
+// A window slot is never a member, wherever it is: it carries no agent stamp,
+// and its kind says it was opened as a window of its own. Moved into the agent's
+// window by the user, it is foreign. So is a beside slot an earlier session of
+// the same agent pane left behind: its stamp names this pane, but its session
+// mark does not name this session, so it is nobody's to arrange.
+//
 // Dead panes count. A pane whose process exited is still on the user's screen
 // under remain-on-exit and still holds its slot until close-pane reaps it, so
 // the grid gives it a cell like any other.
 //
 // Members come back in slot order, the oldest pane first within a slot, which is
 // the order of the grid's cells.
-func classifyWindow(self paneRef, panes []paneInfo, reg map[paneRef]paneRecord) ([]paneRecord, string) {
+func classifyWindow(self paneRef, mine string, panes []paneInfo, reg map[paneRef]paneRecord) ([]paneRecord, string) {
 	var members []paneRecord
 	found := map[string]bool{}
 	for _, p := range panes {
@@ -206,12 +221,16 @@ func classifyWindow(self paneRef, panes []paneInfo, reg map[paneRef]paneRecord) 
 			found[foreignAdoptedPane] = true
 		case rec.Owner != ownerAgent:
 			found[foreignUserPane] = true
+		case rec.Kind == paneWindow:
+			found[foreignWindowSlot] = true
 		case rec.Slot < slotDefault:
 			found[foreignUnslotted] = true
 		case rec.Agent.empty():
 			found[foreignUnstamped] = true
 		case rec.Agent != self:
 			found[foreignOtherAgent] = true
+		case mine == "" || rec.Session != mine:
+			found[foreignEndedSession] = true
 		default:
 			members = append(members, rec)
 		}
