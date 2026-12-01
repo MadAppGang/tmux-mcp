@@ -58,10 +58,14 @@ type slots struct {
 	cwd     string
 	session agentSession
 	slotMu  sync.Mutex
+
+	// runs is the record of the command start-and-watch last started in each
+	// slot. It has its own lock; see runTracker.
+	runs *runTracker
 }
 
 func newSlots(b Backend) *slots {
-	s := &slots{b: b, shell: "bash", session: identifyAgentSession(context.Background(), b)}
+	s := &slots{b: b, shell: "bash", session: identifyAgentSession(context.Background(), b), runs: newRunTracker()}
 	if wd, err := os.Getwd(); err == nil {
 		s.cwd = wd
 	}
@@ -1438,11 +1442,18 @@ func (s *slots) closePanes(ctx context.Context, sel closeSelector) ([]closedPane
 		return nil, visibleError(err)
 	}
 
+	closed, err := s.closePanesLocked(ctx, sel, self)
+	// Closing a slot's pane ends the record of the command run in it, whatever
+	// the close answered.
+	if sel.All {
+		s.runs.dropAll()
+	} else {
+		s.runs.drop(sel.Slot)
+	}
 	// Every close ends by fitting the agent grid to the slots that are left,
 	// whatever was closed and whether anything was. That is also where a pane
 	// that died or vanished on its own is accounted for. In default mode it
 	// reads the window's mode and moves nothing.
-	closed, err := s.closePanesLocked(ctx, sel, self)
 	if err == nil && !self.empty() {
 		s.regridAfterCloseLocked(ctx, self)
 	}

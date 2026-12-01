@@ -660,6 +660,14 @@ func (s *slots) resolveSlotOrEphemeral(
 	if err != nil {
 		return paneTarget{}, false, visibleError(err)
 	}
+	// Every caller of this path sends input to the slot next, so this is where
+	// the slot's record of its last start-and-watch is examined. A new pane
+	// invalidates it outright.
+	if tgt.Created {
+		s.runs.drop(tgt.Slot)
+	} else {
+		s.runs.noteInput(tgt.Slot)
+	}
 	return tgt, false, nil
 }
 
@@ -741,6 +749,10 @@ func (s *slots) resolveSlotWithLayout(
 	tgt, outcome, err := s.openSlot(ctx, slot, kind, layout, true, label)
 	if err != nil {
 		return paneTarget{}, layoutOutcome{}, visibleError(err)
+	}
+	// A new pane in the slot ends the record of the command run in the old one.
+	if tgt.Created {
+		s.runs.drop(tgt.Slot)
 	}
 	return tgt, outcome, nil
 }

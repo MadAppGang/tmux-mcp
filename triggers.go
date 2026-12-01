@@ -75,6 +75,9 @@ type MonitorState struct {
 	Start time.Time
 	// Backend provides multiplexer access.
 	Backend Backend
+	// Run is the slot's record of the command start-and-watch last started, as
+	// it was when monitoring began. It may be nil.
+	Run *runWatch
 }
 
 // Trigger defines a named condition that, when true, terminates monitoring.
@@ -88,7 +91,7 @@ type Trigger struct {
 // parseTriggers converts a comma-separated list of trigger names into Trigger
 // slices. Supported names:
 //
-//	exit         — process group exited
+//	exit         — the tracked command exited, or the pane's process did
 //	shell        — foreground command reverted to a shell
 //	idle:N       — no new output for N seconds
 //	user_input   — native OS detection: process waiting for terminal input
@@ -153,7 +156,10 @@ func buildTrigger(name string, b Backend) *Trigger {
 					return false, ""
 				}
 				if !s.PaneState.IsAlive {
-					return true, fmt.Sprintf("Process exited with code %d", s.PaneState.ExitCode)
+					return true, "the pane's process exited"
+				}
+				if code, ok := s.Run.trackedExit(s.PaneState); ok {
+					return true, fmt.Sprintf("the command exited with code %d", code)
 				}
 				return false, ""
 			},
@@ -270,12 +276,19 @@ func buildTrigger(name string, b Backend) *Trigger {
 // or a field that is structurally always false on a read — which would teach the
 // model that a read might create.
 type WatchResult struct {
-	Slot      int        `json:"slot"`
-	Created   *bool      `json:"created,omitempty"`   // creating tools only; nil means "not applicable"
-	Event     string     `json:"event"`               // trigger name or "timeout"
-	Detail    string     `json:"detail"`              // human-readable explanation
-	Elapsed   float64    `json:"elapsed"`             // seconds
-	Output    string     `json:"output"`              // all new content accumulated
+	Slot    int     `json:"slot"`
+	Created *bool   `json:"created,omitempty"` // creating tools only; nil means "not applicable"
+	Event   string  `json:"event"`             // trigger name or "timeout"
+	Detail  string  `json:"detail"`            // human-readable explanation
+	Elapsed float64 `json:"elapsed"`           // seconds
+	Output  string  `json:"output"`            // all new content accumulated
+
+	// ExitStatus and ExitCode describe the command the latest start-and-watch
+	// started in the slot: "exited" with its code, "running", or "unknown".
+	// ExitCode is null unless ExitStatus is "exited"; a code is never guessed.
+	ExitStatus string `json:"exitStatus"`
+	ExitCode   *int   `json:"exitCode"`
+
 	PaneState *PaneState `json:"paneState,omitempty"` // final process state
 }
 
@@ -295,18 +308,27 @@ type WatchResult struct {
 //
 // The command can be echoed more than once: a plain shell echoes it as it is
 // accepted, and a prompt that redraws the accepted command line (powerlevel10k
-// does) echoes it a second time. Both echoes are contiguous and precede any real
-// output, so drop leading lines for as long as they are echoes — and stop at the
-// first line that is not, because everything from there on is the command's own
-// output.
-func dropEcho(lines []string, cmd string) []string {
-	if cmd == "" {
-		return lines
-	}
-	for len(lines) > 0 && isCommandEcho(lines[0], cmd) {
+// does) echoes it a second time. A wrapped command has two echoes of different
+// text: the line typed at the shell and the marker line the script prints. All
+// of them are contiguous and precede any real output, so drop leading lines for
+// as long as each is an echo of any of echoes — and stop at the first line that
+// is not, because everything from there on is the command's own output. An
+// empty echo matches nothing.
+func dropEcho(lines []string, echoes []string) []string {
+	for len(lines) > 0 && isAnyEcho(lines[0], echoes) {
 		lines = lines[1:]
 	}
 	return lines
+}
+
+// isAnyEcho reports whether line is an echo of one of echoes.
+func isAnyEcho(line string, echoes []string) bool {
+	for _, e := range echoes {
+		if e != "" && isCommandEcho(line, e) {
+			return true
+		}
+	}
+	return false
 }
 
 // promptSigils are the characters a shell prompt conventionally ends with, just
@@ -345,7 +367,9 @@ func isCommandEcho(line, cmd string) bool {
 
 // monitorPane runs the smart trigger-based monitoring loop, taking its own
 // baseline from the pane's current contents. This is the watch-pane entry point:
-// no command is being sent, so there is nothing to exclude from the output.
+// no command is being sent, so there is nothing to exclude from the output. run
+// is the slot's record as this watch began, so the result can say what became
+// of the command start-and-watch last started there.
 func monitorPane(
 	ctx context.Context,
 	s *server.MCPServer,
@@ -355,9 +379,10 @@ func monitorPane(
 	triggers []Trigger,
 	timeoutSecs int,
 	emitter *ChannelEmitter,
+	run *runWatch,
 ) (*WatchResult, error) {
 	// created is nil: this is watch-pane's entry point, and watch-pane reads.
-	return monitorPaneFrom(ctx, s, b, tgt, nil, nil, "", mode, triggers, timeoutSecs, emitter)
+	return monitorPaneFrom(ctx, s, b, tgt, nil, nil, nil, run, mode, triggers, timeoutSecs, emitter)
 }
 
 // monitorPaneFrom polls at mode.PollInterval, checks all triggers each tick,
@@ -372,18 +397,23 @@ func monitorPane(
 // registers as new content, and the readiness pattern never matches — the tool
 // reports a timeout for a command that succeeded in under a millisecond.
 //
-// echoCmd, when non-empty, is that command; its echoed line is stripped from the
-// trigger input. See dropEcho.
+// echoes are the lines the shell shows for that command before its output: the
+// command itself, or the typed line and the marker of a wrapped one. They are
+// stripped from the trigger input. See dropEcho.
+//
+// run is the slot's record as the watch began. The exit trigger reads it, and
+// every result carries the exitStatus and exitCode it gives; see
+// runWatch.report.
 //
 // It takes the RESOLVED target and the created pointer, not a bare handle, and
 // that is a bug this contract would otherwise ship. Emit fires from INSIDE this
 // function, at four return paths, and the handlers used to fill the slot in
 // after it returned. That was invisible while WatchResult carried a pane id the
 // monitor populated itself; with the id gone, every channel notification would
-// have announced "slot 0" — the one field the event exists to carry. So the four
-// WatchResult constructions below set Slot and Created at construction, the
-// handlers set nothing afterwards, and there is no window in which the struct is
-// incomplete. See TestChannelEventNamesTheSlot.
+// have announced "slot 0" — the one field the event exists to carry. So the one
+// WatchResult construction below, in finish, sets Slot and Created at
+// construction, the handlers set nothing afterwards, and there is no window in
+// which the struct is incomplete. See TestChannelEventNamesTheSlot.
 func monitorPaneFrom(
 	ctx context.Context,
 	s *server.MCPServer,
@@ -391,7 +421,8 @@ func monitorPaneFrom(
 	tgt paneTarget,
 	created *bool,
 	baseline *string,
-	echoCmd string,
+	echoes []string,
+	run *runWatch,
 	mode NotificationMode,
 	triggers []Trigger,
 	timeoutSecs int,
@@ -425,6 +456,33 @@ func monitorPaneFrom(
 		LastOutputTime:   start,
 		Start:            start,
 		Backend:          b,
+		Run:              run,
+	}
+
+	// finish builds the result, reads the exit status, and emits. Every return
+	// below goes through it, so no result leaves without its slot, created and
+	// exit status set.
+	finish := func(event, detail string, paneState *PaneState) *WatchResult {
+		status, code, replaced := run.report(ctx, b, pane)
+		if replaced {
+			if detail != "" {
+				detail += "; "
+			}
+			detail += replacedDetail
+		}
+		result := &WatchResult{
+			Slot:       tgt.Slot,
+			Created:    created,
+			Event:      event,
+			Detail:     detail,
+			Elapsed:    time.Since(start).Seconds(),
+			Output:     ms.AllOutput.String(),
+			ExitStatus: status,
+			ExitCode:   code,
+			PaneState:  paneState,
+		}
+		emitter.Emit(ctx, result)
+		return result
 	}
 
 	ticker := time.NewTicker(mode.PollInterval)
@@ -449,31 +507,11 @@ func monitorPaneFrom(
 				for _, trig := range triggers {
 					fired, detail := trig.Check(ctx, ms)
 					if fired {
-						result := &WatchResult{
-							Slot:      tgt.Slot,
-							Created:   created,
-							Event:     trig.Name,
-							Detail:    detail,
-							Elapsed:   elapsed.Seconds(),
-							Output:    ms.AllOutput.String(),
-							PaneState: paneState,
-						}
-						emitter.Emit(ctx, result)
-						return result, nil
+						return finish(trig.Name, detail, paneState), nil
 					}
 				}
 				if elapsed >= time.Duration(timeoutSecs)*time.Second {
-					result := &WatchResult{
-						Slot:      tgt.Slot,
-						Created:   created,
-						Event:     "timeout",
-						Detail:    fmt.Sprintf("Timed out after %ds", timeoutSecs),
-						Elapsed:   elapsed.Seconds(),
-						Output:    ms.AllOutput.String(),
-						PaneState: paneState,
-					}
-					emitter.Emit(ctx, result)
-					return result, nil
+					return finish("timeout", fmt.Sprintf("Timed out after %ds", timeoutSecs), paneState), nil
 				}
 				continue
 			}
@@ -519,7 +557,7 @@ func monitorPaneFrom(
 				}
 			}
 			// Keep the command we typed out of the triggers' view.
-			nonEmpty = dropEcho(nonEmpty, echoCmd)
+			nonEmpty = dropEcho(nonEmpty, echoes)
 			ms.NewLines = nonEmpty
 
 			// Track output quiescence for the idle trigger: only genuinely new
@@ -539,17 +577,7 @@ func monitorPaneFrom(
 			for _, trig := range triggers {
 				fired, detail := trig.Check(ctx, ms)
 				if fired {
-					result := &WatchResult{
-						Slot:      tgt.Slot,
-						Created:   created,
-						Event:     trig.Name,
-						Detail:    detail,
-						Elapsed:   elapsed.Seconds(),
-						Output:    ms.AllOutput.String(),
-						PaneState: paneState,
-					}
-					emitter.Emit(ctx, result)
-					return result, nil
+					return finish(trig.Name, detail, paneState), nil
 				}
 			}
 
@@ -579,17 +607,7 @@ func monitorPaneFrom(
 
 			// Check overall timeout.
 			if elapsed >= timeout {
-				result := &WatchResult{
-					Slot:      tgt.Slot,
-					Created:   created,
-					Event:     "timeout",
-					Detail:    fmt.Sprintf("Timed out after %ds", timeoutSecs),
-					Elapsed:   elapsed.Seconds(),
-					Output:    ms.AllOutput.String(),
-					PaneState: paneState,
-				}
-				emitter.Emit(ctx, result)
-				return result, nil
+				return finish("timeout", fmt.Sprintf("Timed out after %ds", timeoutSecs), paneState), nil
 			}
 		}
 	}

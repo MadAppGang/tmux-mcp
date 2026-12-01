@@ -447,17 +447,26 @@ func execToolResult(v any, outcome *execOutcome) (*mcp.CallToolResult, error) {
 func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitter) {
 	addAgenticTool(s, mcp.NewTool("start-and-watch",
 		mcp.WithDescription("Start a command in a helper pane and monitor its output. Blocks until "+
-			"a readiness pattern matches, a named trigger fires, or the timeout expires. With no "+
-			"slot the command starts in helper slot 1, a reusable pane beside the agent in the "+
-			"user's own window — so a dev server started here stays visible and can be watched "+
-			"again later."),
+			"the readiness pattern matches, a trigger fires, or the timeout expires; pattern is "+
+			"optional, and with none the watch ends on its triggers (by default when the command "+
+			"exits or prints an error). With no slot the command starts in helper slot 1, a "+
+			"reusable pane beside the agent in the user's own window — so a dev server started "+
+			"here stays visible and can be watched again later. At a shell prompt the command "+
+			"runs in a subshell (under fish, in a child fish), so cd, export, source "+
+			".venv/bin/activate or nvm use do not persist into later commands in the slot; to "+
+			"change the slot's shell itself, use send-keys. The result's exitStatus is \"exited\" "+
+			"with the command's exitCode once it has ended, \"running\" while it runs, and "+
+			"\"unknown\" when the server cannot know, for example when the command was typed into "+
+			"a program other than the pane's shell; exitCode is null unless exitStatus is "+
+			"\"exited\", and it is never a guessed 0. exitStatus and exitCode describe the command "+
+			"that the latest start-and-watch started in the slot; they say nothing about a command "+
+			"the user typed later, or about input sent with send-keys."),
 		mcp.WithString("command",
 			mcp.Required(),
 			mcp.Description("Command to start (e.g. \"npm run dev\")"),
 		),
 		mcp.WithString("pattern",
-			mcp.Required(),
-			mcp.Description("Regex pattern indicating readiness (e.g. \"listening on|ready in|compiled successfully\"). This is the primary trigger."),
+			mcp.Description("Optional regex indicating readiness (e.g. \"listening on|ready in|compiled successfully\"). With no pattern the watch ends on its triggers."),
 		),
 		mcp.WithString("mode",
 			mcp.Description("Notification preset: quick (0.5s poll/1s or 10 lines), medium (1s poll/5s or 40 lines), slow (2s poll/30s or 100 lines), line (200ms poll/1 line), bunch (500ms poll/10 lines), screen (1s poll/40 lines). Default: quick"),
@@ -477,18 +486,17 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 		if err != nil {
 			return nil, err
 		}
-		patternStr, err := req.RequireString("pattern")
-		if err != nil {
-			return nil, err
-		}
+		patternStr := req.GetString("pattern", "")
 
 		modeName := req.GetString("mode", "quick")
 		triggerSpec := req.GetString("triggers", "exit,error")
 		timeoutSecs := req.GetInt("timeout", 60)
 
-		re, err := regexp.Compile(patternStr)
-		if err != nil {
-			return nil, fmt.Errorf("invalid pattern %q: %w", patternStr, err)
+		var re *regexp.Regexp
+		if patternStr != "" {
+			if re, err = regexp.Compile(patternStr); err != nil {
+				return nil, fmt.Errorf("invalid pattern %q: %w", patternStr, err)
+			}
 		}
 
 		// Resolution failures are reported as tool errors rather than as the
@@ -503,9 +511,11 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 
 		mode := resolveMode(modeName)
 
-		// Build the trigger list: readiness pattern is always first.
-		triggers := []Trigger{
-			{
+		// Build the trigger list: the readiness pattern, when there is one, is
+		// first.
+		var triggers []Trigger
+		if re != nil {
+			triggers = append(triggers, Trigger{
 				Name: "pattern:" + patternStr,
 				Check: func(_ context.Context, ms *MonitorState) (bool, string) {
 					for _, line := range ms.NewLines {
@@ -515,7 +525,7 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 					}
 					return false, ""
 				},
-			},
+			})
 		}
 		// Append additional triggers.
 		triggers = append(triggers, parseTriggers(triggerSpec, sl.b)...)
@@ -529,19 +539,20 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 		baseline, _ := sl.b.Capture(ctx, pane, 0, false)
 
 		sl.retitleForCommand(ctx, tgt, command)
-		if err := sl.sendValidated(ctx, pane, command, true, true); err != nil {
+		echoes, err := sl.startCommand(ctx, tgt, command)
+		if err != nil {
 			return nil, fmt.Errorf("failed to send command: slot %d: %w", tgt.Slot, err)
 		}
 
-		// Passing the command lets the monitor drop the shell's echo of it, which
-		// would otherwise be the first line of new output and would be matched by
-		// the error and pattern triggers. See dropEcho.
+		// Passing the echoes lets the monitor drop the shell's echo of what was
+		// typed, which would otherwise be the first line of new output and would
+		// be matched by the error and pattern triggers. See dropEcho.
 		//
 		// This is a CREATING tool, so created is non-nil, and it goes in here
 		// rather than being assigned to the result afterwards — see
 		// monitorPaneFrom, where Emit fires before this function returns.
-		result, err := monitorPaneFrom(ctx, s, sl.b, tgt, creating(tgt.Created), &baseline, command,
-			mode, triggers, timeoutSecs, emitter)
+		result, err := monitorPaneFrom(ctx, s, sl.b, tgt, creating(tgt.Created), &baseline, echoes,
+			sl.watchRun(tgt), mode, triggers, timeoutSecs, emitter)
 		if err != nil {
 			return nil, err
 		}
@@ -905,7 +916,9 @@ func registerWatchPane(s *server.MCPServer, sl *slots, emitter *ChannelEmitter) 
 		mcp.WithDescription("Monitor a helper pane using smart triggers. Blocks until a trigger "+
 			"fires or the timeout expires. With no slot it watches helper slot 1, which is where "+
 			"start-and-watch and execute-command run by default. Watching a slot that has not been "+
-			"opened is an error: use start-and-watch to open one and watch it in a single call."),
+			"opened is an error: use start-and-watch to open one and watch it in a single call. "+
+			"The result's exitStatus and exitCode are as start-and-watch describes them: they "+
+			"describe the command that the latest start-and-watch started in the slot."),
 		mcp.WithString("mode",
 			mcp.Description("Notification preset: quick (0.5s poll/1s or 10 lines), medium (1s poll/5s or 40 lines), slow (2s poll/30s or 100 lines), line (200ms poll/1 line), bunch (500ms poll/10 lines), screen (1s poll/40 lines). Default: medium"),
 			mcp.Enum("quick", "medium", "slow", "line", "bunch", "screen"),
@@ -934,7 +947,7 @@ func registerWatchPane(s *server.MCPServer, sl *slots, emitter *ChannelEmitter) 
 		// created is nil: this is a READING tool, and a field that is
 		// structurally always false would teach the model that a read might
 		// create. The key is absent from the response entirely.
-		result, err := monitorPane(ctx, s, sl.b, tgt, mode, triggers, timeoutSecs, emitter)
+		result, err := monitorPane(ctx, s, sl.b, tgt, mode, triggers, timeoutSecs, emitter, sl.watchRun(tgt))
 		if err != nil {
 			return nil, err
 		}

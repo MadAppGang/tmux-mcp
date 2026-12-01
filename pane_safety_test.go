@@ -162,7 +162,7 @@ func TestDropEcho(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := dropEcho(tc.in, tc.cmd)
+			got := dropEcho(tc.in, []string{tc.cmd})
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("dropEcho(%q, %q)\n got: %q\nwant: %q", tc.in, tc.cmd, got, tc.want)
 			}

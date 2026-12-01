@@ -272,7 +272,7 @@ func TestNoResponseCarriesAnId(t *testing.T) {
 		"execResult":      execResult{slotResolution: slotResolution{Slot: 1, Created: creating(false)}, Output: "x", ExitCode: 1, TimedOut: true},
 		"WatchResult": WatchResult{
 			Slot: 2, Created: creating(false), Event: "exit", Detail: realFailure,
-			Output: "...", PaneState: &PaneState{PanePID: 7},
+			Output: "...", ExitStatus: exitStatusExited, ExitCode: new(int), PaneState: &PaneState{PanePID: 7},
 		},
 		"closedPane":    closedPane{Slot: 1, Action: actionError, Detail: realFailure},
 		"slotListing":   slotListing{Slot: 2, Isolated: true, Origin: originCreated, ForegroundCmd: "python3", IsAlive: true},
@@ -1033,4 +1033,66 @@ func TestPaneArgumentsAreRefusedWhereThereIsNoPane(t *testing.T) {
 				"nothing", tool, res)
 		}
 	}
+}
+
+// startAndWatchExitSentence is the sentence start-and-watch's description
+// carries about what exitStatus and exitCode describe.
+const startAndWatchExitSentence = "exitStatus and exitCode describe the command that the latest " +
+	"start-and-watch started in the slot; they say nothing about a command the user typed later, " +
+	"or about input sent with send-keys."
+
+// TestStartAndWatchContract: pattern is optional, command is required, and the
+// description states what the exit fields describe and that the command runs
+// in a subshell.
+func TestStartAndWatchContract(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires tmux")
+	}
+	c := newMCPClient(t)
+	schema := toolSchemas(t, c)["start-and-watch"]
+	props, _ := schema["properties"].(map[string]any)
+	if _, ok := props["pattern"]; !ok {
+		t.Fatalf("start-and-watch declares no pattern: %v", props)
+	}
+	required, _ := schema["required"].([]any)
+	if containsString(anyStrings(required), "pattern") || !containsString(anyStrings(required), "command") {
+		t.Errorf("start-and-watch requires %v, want command and not pattern", required)
+	}
+
+	raw := c.call(t, "tools/list", map[string]any{})
+	var list struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	for _, tool := range list.Tools {
+		if tool.Name != "start-and-watch" {
+			continue
+		}
+		for _, want := range []string{startAndWatchExitSentence, "subshell", "exitStatus", "pattern is optional"} {
+			if !strings.Contains(tool.Description, want) {
+				t.Errorf("start-and-watch's description lacks %q:\n%s", want, tool.Description)
+			}
+		}
+	}
+
+	// A start-and-watch with no pattern ends on its triggers.
+	w := watch(t, c, "start-and-watch", map[string]any{"command": "exit 5", "isolated": true, "slot": 9, "timeout": 20})
+	requireExited(t, w, 5)
+	c.callToolJSON(t, "close-pane", map[string]any{"slot": 9}, &[]closedPane{})
+}
+
+// anyStrings keeps the strings of a decoded JSON array.
+func anyStrings(values []any) []string {
+	var out []string
+	for _, v := range values {
+		if s, ok := v.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
 }
