@@ -20,14 +20,15 @@
         "designer@magus": "latest",
         "terminal@magus": "latest",
         "explanatory-output-style@claude-plugins-official": "latest",
-        "gopls-lsp@claude-plugins-official": "latest",
         "claudish@magus": "latest",
-        "mnemex@magus": "latest",
         "skill-creator@claude-plugins-official": "latest",
-        "madbench@magus": "latest"
+        "madbench@magus": "latest",
+        "code-search@magus": "latest",
+        "go@magus": "latest",
+        "orchestrator@magus": "latest"
       },
       "createdAt": "2026-11-06T04:54:39.245Z",
-      "updatedAt": "2026-11-06T04:56:57.358Z"
+      "updatedAt": "2026-12-01T09:34:26.071Z"
     }
   },
   "default": "default"
