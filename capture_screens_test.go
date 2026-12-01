@@ -129,7 +129,10 @@ func TestHerdrCaptureWhilePrinting(t *testing.T) {
 		"command":  "for i in $(seq 1 100000); do printf '\\e[3%dmline-%d\\e[0m\\n' $((i % 7 + 1)) $i; sleep 0.01; done",
 		"triggers": "pattern:line-50", "timeout": 30,
 	})
-	emptyText, emptyHistory, blank := 0, 0, 0
+	// Every read is a text capture in both forms. A screenshot costs a render
+	// of about two seconds, so every fifth read also takes one: six in all,
+	// spread over the same printing window.
+	emptyText, emptyHistory, blank, shots := 0, 0, 0, 0
 	for i := 0; i < 30; i++ {
 		if strings.TrimSpace(captureOf(t, c, map[string]any{"slot": 1})) == "" {
 			emptyText++
@@ -137,14 +140,17 @@ func TestHerdrCaptureWhilePrinting(t *testing.T) {
 		if strings.TrimSpace(captureOf(t, c, map[string]any{"slot": 1, "lines": 50})) == "" {
 			emptyHistory++
 		}
-		if ink, ok := pngInk(t, c, map[string]any{"slot": 1}); ok && ink == 0 {
-			blank++
+		if i%5 == 0 {
+			shots++
+			if ink, ok := pngInk(t, c, map[string]any{"slot": 1}); ok && ink == 0 {
+				blank++
+			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	if emptyText+emptyHistory+blank > 0 {
-		t.Errorf("in 30 reads of a printing slot: %d empty captures, %d empty captures with lines:50, %d blank screenshots",
-			emptyText, emptyHistory, blank)
+		t.Errorf("in 30 reads of a printing slot: %d empty captures, %d empty captures with lines:50, %d of %d screenshots blank",
+			emptyText, emptyHistory, blank, shots)
 	}
 	callTool(t, c, "send-keys", map[string]any{"slot": 1, "keys": "C-c", "literal": false})
 	callTool(t, c, "close-pane", map[string]any{"slot": 1})
