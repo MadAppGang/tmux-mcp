@@ -853,6 +853,18 @@ func registerCapturePane(s *server.MCPServer, sl *slots) {
 		}
 		lines := req.GetInt("lines", 0)
 		colors := req.GetBool("colors", false)
+		// A full-screen program draws on the alternate screen, which keeps no
+		// history. tmux still returns the history of the screen underneath
+		// for a read that asks for lines above, so the shell's old output
+		// would come back mixed with the program's screen as if both were
+		// showing. The program's screen alone is read instead, and the result
+		// says why the history is missing.
+		alternate := false
+		if lines > 0 {
+			if on, err := sl.b.AlternateScreen(ctx, tgt.Ref); err == nil && on {
+				alternate, lines = true, 0
+			}
+		}
 		content, err := sl.b.Capture(ctx, tgt.Ref, lines, colors)
 		if err != nil {
 			return mcp.NewToolResultErrorFromErr("failed to capture pane", err), nil
@@ -866,9 +878,18 @@ func registerCapturePane(s *server.MCPServer, sl *slots) {
 		// See slotContent.
 		res := mcp.NewToolResultText(content)
 		res.StructuredContent = slotContent{Slot: tgt.Slot, Content: content}
+		if alternate {
+			res.Content = append(res.Content, mcp.NewTextContent(fmt.Sprintf(alternateScreenNote, tgt.Slot)))
+		}
 		return res, nil
 	})
 }
+
+// alternateScreenNote rides beside a capture that asked for history while the
+// slot showed a full-screen program.
+const alternateScreenNote = "slot %d is showing a full-screen program on its alternate screen, " +
+	"which has no history, so this is the program's screen only; the lines of history asked for " +
+	"belong to the shell underneath and were left out"
 
 // ---- screenshot-pane ----
 

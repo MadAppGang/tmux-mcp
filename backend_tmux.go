@@ -1629,6 +1629,12 @@ type Backend interface {
 	// has to judge from the screen alone.
 	Cursor(ctx context.Context, p paneRef) (row int, known bool, err error)
 
+	// AlternateScreen reports whether the pane is showing its alternate
+	// screen, the one a full-screen program draws on. That screen has no
+	// history: lines above it belong to the screen underneath. A backend that
+	// cannot tell answers false.
+	AlternateScreen(ctx context.Context, p paneRef) (bool, error)
+
 	// Foreground is the OS-level state of the pane's process, including the
 	// tty facts the readiness gate reads (InputKnown, LineEditing,
 	// PendingInput). It returns errPaneGone for a pane that no longer exists.
@@ -2003,6 +2009,15 @@ func (b *tmuxBackend) Capture(ctx context.Context, p paneRef, lines int, colors 
 
 func (b *tmuxBackend) Screen(ctx context.Context, p paneRef) (screen, error) {
 	return b.c.Screen(ctx, p.target())
+}
+
+func (b *tmuxBackend) AlternateScreen(ctx context.Context, p paneRef) (bool, error) {
+	socket, bareID := parseTarget(p.target())
+	out, err := b.c.runWithSocket(ctx, socket, "display-message", "-p", "-t", bareID, "#{alternate_on}")
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(out) == "1", nil
 }
 
 func (b *tmuxBackend) Cursor(ctx context.Context, p paneRef) (int, bool, error) {

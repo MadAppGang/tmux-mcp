@@ -842,6 +842,15 @@ func (b *herdrBackend) Screen(ctx context.Context, p paneRef) (screen, error) {
 	return screen{ANSI: strings.TrimRight(string(out), "\n"), Cols: cols, Rows: rows}, nil
 }
 
+// AlternateScreen answers false for a herdr pane: herdr does not say which
+// screen a pane shows. An isolated slot is a tmux pane and answers as one.
+func (b *herdrBackend) AlternateScreen(ctx context.Context, p paneRef) (bool, error) {
+	if isolatedRef(p) {
+		return b.iso.AlternateScreen(ctx, p)
+	}
+	return false, nil
+}
+
 // Cursor reports no cursor for a herdr pane: herdr exposes none, in no read
 // source and not in the layout. An isolated slot is a tmux pane and answers as
 // one.
