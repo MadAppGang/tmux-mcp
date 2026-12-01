@@ -229,11 +229,11 @@ func (s *slots) readGridLocked(ctx context.Context, self paneRef) (gridState, *l
 		out := inDefaultMode()
 		return gridState{}, &out
 	}
-	reg, err := s.b.Records(ctx, self)
+	reg, err := s.b.WindowRecords(ctx, self)
 	if err == nil {
 		var panes []paneInfo
 		if panes, err = s.b.Siblings(ctx, self); err == nil {
-			members, foreign := classifyWindow(self, panes, reg)
+			members, foreign := classifyWindow(self, s.session.mark(), panes, reg)
 			return gridState{win: win, panes: panes, members: members, foreign: foreign}, nil
 		}
 	}

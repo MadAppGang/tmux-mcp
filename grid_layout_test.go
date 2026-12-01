@@ -294,11 +294,11 @@ func TestGridCapacity(t *testing.T) {
 func TestGridMembers(t *testing.T) {
 	self, low, old, young := newPaneRef("%100"), newPaneRef("%101"), newPaneRef("%102"), newPaneRef("%103")
 	reg := map[paneRef]paneRecord{
-		low:   {Ref: low, Owner: "agent", Slot: 2, Seq: 9, Agent: self},
-		old:   {Ref: old, Owner: "agent", Slot: 7, Seq: 3, Dead: true, Agent: self},
-		young: {Ref: young, Owner: "agent", Slot: 7, Seq: 10, Agent: self},
+		low:   {Ref: low, Owner: "agent", Slot: 2, Seq: 9, Agent: self, Session: "1.2", Kind: paneBeside},
+		old:   {Ref: old, Owner: "agent", Slot: 7, Seq: 3, Dead: true, Agent: self, Session: "1.2", Kind: paneBeside},
+		young: {Ref: young, Owner: "agent", Slot: 7, Seq: 10, Agent: self, Session: "1.2", Kind: paneBeside},
 	}
-	members, reason := classifyWindow(self, []paneInfo{
+	members, reason := classifyWindow(self, "1.2", []paneInfo{
 		{Ref: young}, {Ref: self}, {Ref: old}, {Ref: low},
 	}, reg)
 	if reason != "" {
@@ -312,6 +312,7 @@ func TestGridMembers(t *testing.T) {
 
 func TestGridForeignReasons(t *testing.T) {
 	self, foreign, other := newPaneRef("%100"), newPaneRef("%101"), newPaneRef("%102")
+	const mine = "42.1"
 	tests := []struct {
 		name   string
 		record *paneRecord
@@ -326,6 +327,13 @@ func TestGridForeignReasons(t *testing.T) {
 			"the window holds a helper pane that does not record which agent opened it, so no pane was moved or resized"},
 		{"unslotted stamped helper", &paneRecord{Ref: foreign, Owner: "agent", Agent: self},
 			"the window holds a helper pane that no slot names, so no pane was moved or resized"},
+		{"window slot moved in", &paneRecord{Ref: foreign, Owner: "agent", Slot: 2, Session: mine, Kind: paneWindow},
+			"the window holds a window slot that was moved into it, so no pane was moved or resized"},
+		{"stamped by this pane in an earlier session", &paneRecord{Ref: foreign, Owner: "agent", Slot: 1,
+			Agent: self, Session: "41.1", Kind: paneBeside},
+			"a slot left by an earlier session is in this window; close it"},
+		{"stamped by this pane with no session", &paneRecord{Ref: foreign, Owner: "agent", Slot: 1, Agent: self},
+			"a slot left by an earlier session is in this window; close it"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -333,7 +341,7 @@ func TestGridForeignReasons(t *testing.T) {
 			if tc.record != nil {
 				reg[foreign] = *tc.record
 			}
-			_, got := classifyWindow(self, []paneInfo{{Ref: self}, {Ref: foreign}}, reg)
+			_, got := classifyWindow(self, mine, []paneInfo{{Ref: self}, {Ref: foreign}}, reg)
 			if got != tc.reason {
 				t.Errorf("refusal=%q, want %q", got, tc.reason)
 			}
@@ -341,6 +349,19 @@ func TestGridForeignReasons(t *testing.T) {
 				t.Errorf("layout reason leaks an id: %q", got)
 			}
 		})
+	}
+}
+
+// TestGridForeignPriorityListsEveryReason is the guard on foreignPriority: a
+// reason classifyWindow can find but the list does not name is never returned,
+// and the window then reads as holding no foreign pane.
+func TestGridForeignPriorityListsEveryReason(t *testing.T) {
+	want := []string{
+		foreignUserPane, foreignAdoptedPane, foreignOtherAgent, foreignEndedSession,
+		foreignWindowSlot, foreignUnstamped, foreignUnslotted,
+	}
+	if !reflect.DeepEqual(foreignPriority, want) {
+		t.Errorf("foreignPriority = %q, want %q", foreignPriority, want)
 	}
 }
 

@@ -120,17 +120,19 @@ const (
 	ownerAcquired  = "acquired" // the user opened the pane; an older server took it as a slot
 )
 
-// paneOptAgent names the agent a helper belongs to: the pane id of the agent
-// whose server created or reclaimed it. It is how the agent grid tells its own
-// helpers from the helpers of another agent in the same window, which slot
+// paneOptAgent names the agent a beside slot belongs to: the pane id of the
+// agent whose server opened or reclaimed it. It is how the agent grid tells its
+// own helpers from the helpers of another agent in the same window, which slot
 // numbers cannot do, because every agent in a window counts its slots from 1.
+// It means "a member of this agent's layout", so only beside slots carry it.
 //
-// It is NOT one of the marks in markOrder, and it does not decide ownership.
-// Resolution, reuse, reclaim and teardown never read it; only the grid does,
-// and the grid reads a missing stamp as "not this agent's". So a pane can lose
-// it, or never get it, and the worst outcome is a grid that is not applied.
-// It is read in the same list-panes as the witness, so it is believed only on a
-// pane whose record is valid.
+// It is one of the marks in markOrder, written before the slot marker, but it
+// does not decide ownership: the session mark does. Resolution, reuse, reclaim
+// and teardown never read it; only the grid does, and the grid reads a missing
+// stamp as "not this agent's". So a pane can lose it, or never get it, and the
+// worst outcome is a grid that is not applied. It is read in the same
+// list-panes as the witness, so it is believed only on a pane whose record is
+// valid.
 //
 // windowOptLayout is the window option holding the grid mode. Its value is a
 // space-separated list of "agent-grid:<agent pane id>" tokens, one per agent in
@@ -145,27 +147,82 @@ const (
 	gridModeToken   = "agent-grid:"
 )
 
+// paneOptSession names the agent session a slot belongs to: the opaque mark of
+// agentSession. It is what makes a slot this session's rather than merely
+// this pane's, so a new agent in the same pane, or an agent started inside a
+// helper pane, sees none of it. A record without it belongs to nobody.
+//
+// paneOptKind is the kind of slot the pane was opened as, "beside" or
+// "window". It is written once, at creation, and never re-derived from where
+// the pane is now, so a pane the user moves keeps its kind.
+const (
+	paneOptSession = "@mcp_session"
+	paneOptKind    = "@mcp_kind"
+)
+
 // markOrder is the write order, expressed as DATA rather than as statement
 // order, so "does the slot marker still go last?" is a question a test can ask
 // instead of a property a reviewer has to notice. TestMarkWriteOrder asserts the
-// whole slice — not its ends, which would pass with the middle two swapped — and
+// whole slice — not its ends, which would pass with the middle swapped — and
 // asserts that the single set-option in each walker is driven by this slice.
 //
 // tmux cannot set several options atomically, so every PREFIX of this sequence
 // is a state a crashed or cancelled process can leave behind, and the order is
-// chosen so that every prefix is inert. Resolution requires all three, so
-// witness-only and witness+owner can never steer a later call towards a
-// half-claimed pane. The reverse order would publish a slot marker on a pane of
-// unknown ownership, and the teardown rule keys off exactly that owner value to
-// decide whether a pane may be killed or must merely be released: a slotted pane
-// nobody can attribute is the one record this server must never produce.
+// chosen so that every prefix is safe:
 //
-// There are exactly THREE marks. The isolated namespace is deliberately not a
-// fourth: it is the NAME of the session an isolated pane lives in, so no path
-// that claims a pane in the user's window can write one — see namespacePrefix,
-// where the alternative (a fourth pane option, stamped by the same single
-// walker) would have landed a namespace on USER panes taken as slots.
-var markOrder = []string{paneOptWitness, paneOptOwner, paneOptSlot}
+//   - witness, or witness and owner: a pane no session claims. Nothing reads
+//     it as anybody's slot, and the user closes it.
+//   - up to the session and the kind: this session's unslotted pane. It
+//     answers to no slot, close-pane({slot:"all"}) sweeps it, and reclaim may
+//     take it when it is a beside pane.
+//   - up to the agent stamp: the same, and still in nobody's grid until it
+//     holds a slot.
+//   - all six: a slot.
+//
+// The slot marker is last because it is the only mark that steers a later call
+// into a pane. The reverse order would publish a slot marker on a pane of
+// unknown ownership, and teardown keys off exactly that owner value to decide
+// whether a pane may be killed or must merely be released.
+//
+// The open calls write everything up to the agent stamp before they return,
+// and the claim writes the slot marker. Not every pane carries every mark: an
+// isolated pane carries no session, kind or stamp (its namespace is the name
+// of its tmux session; see namespacePrefix), and only a beside slot carries a
+// stamp. A mark with no value is skipped, never written empty, so the marks a
+// pane does carry are still written in this order.
+var markOrder = []string{paneOptWitness, paneOptOwner, paneOptSession, paneOptKind, paneOptAgent, paneOptSlot}
+
+// paneMarks is what one walk of markOrder writes. The witness is always the
+// pane's own id; every other field is skipped when it is zero.
+type paneMarks struct {
+	owner   string
+	session string
+	kind    paneKind
+	agent   string // the agent's bare pane id
+	slot    int
+}
+
+// value is what a mark is set to on the pane with the given bare id, or "" for
+// a mark this walk does not write.
+func (m paneMarks) value(opt, paneID string) string {
+	switch opt {
+	case paneOptWitness:
+		return paneID
+	case paneOptOwner:
+		return m.owner
+	case paneOptSession:
+		return m.session
+	case paneOptKind:
+		return string(m.kind)
+	case paneOptAgent:
+		return m.agent
+	case paneOptSlot:
+		if m.slot > 0 {
+			return strconv.Itoa(m.slot)
+		}
+	}
+	return ""
+}
 
 // tmuxClient wraps tmux CLI interactions.
 //
@@ -480,27 +537,26 @@ func (t *tmuxClient) CapturePane(ctx context.Context, paneID string, lines int, 
 // paneID must be a bare tmux ID (no "headless:" prefix), because it is compared
 // against #{pane_id}, which tmux always reports bare.
 func (t *tmuxClient) markPaneOwned(ctx context.Context, socket, paneID string) error {
-	return t.markPaneOwnedAs(ctx, socket, paneID, ownerAgent, 0)
+	return t.markPaneOwnedAs(ctx, socket, paneID, paneMarks{owner: ownerAgent})
 }
 
-// markPaneOwnedAs records a pane in the registry under a given owner and slot.
-// It is the ONE walker of markOrder, and the port calls it Claim.
+// markPaneOwnedAs writes a pane's registry marks. It is the ONE walker of
+// markOrder: the open calls and the port's Claim both write through it.
 //
 // The order is not restated here: it is markOrder, as data, with the whole
 // argument for it written on the variable. What matters at this call site is
 // that the loop is the only way an option gets written, so a future edit that
-// adds a fourth mark has to add it to the slice — where the prefix argument is —
-// rather than as a fourth statement nobody re-derives the safety of.
+// adds a mark has to add it to the slice — where the prefix argument is —
+// rather than as another statement nobody re-derives the safety of.
 //
 // It returns on the FIRST failure, so a cancelled context or one transient tmux
-// error leaves a prefix of markOrder on the pane. A caller whose claim fails
-// treats the pane as not claimed; see reclaimPaneLocked and resolveHelperLocked.
+// error leaves a prefix of markOrder on the pane. A caller whose write fails
+// treats the pane as not claimed; see OpenBeside and resolveHelperLocked.
 //
-// slot <= 0 writes no slot marker at all rather than clearing one. A pane being
+// A zero field writes nothing rather than clearing the mark. A pane being
 // claimed for the first time has nothing to clear, and an unconditional unset
-// would put a third tmux call on every pane creation for no gain;
-// setPaneSlot(id, 0) is the explicit way to remove a marker from a pane that has
-// one.
+// would put extra tmux calls on every pane creation for no gain;
+// setPaneSlot(id, 0) is the explicit way to remove a slot marker.
 //
 // paneID must be a bare tmux ID (no "headless:" prefix). This differs from
 // setPaneSlot, clearPaneRegistration and setPaneTitle, which take the prefixed
@@ -510,19 +566,11 @@ func (t *tmuxClient) markPaneOwned(ctx context.Context, socket, paneID string) e
 // written as a witness that can never equal #{pane_id}, producing a pane that is
 // permanently invisible to the registry), which is why it is restated on all
 // five functions rather than assumed.
-func (t *tmuxClient) markPaneOwnedAs(ctx context.Context, socket, paneID, owner string, slot int) error {
+func (t *tmuxClient) markPaneOwnedAs(ctx context.Context, socket, paneID string, m paneMarks) error {
 	for _, opt := range markOrder {
-		var value string
-		switch opt {
-		case paneOptWitness:
-			value = paneID
-		case paneOptOwner:
-			value = owner
-		case paneOptSlot:
-			if slot <= 0 {
-				continue
-			}
-			value = strconv.Itoa(slot)
+		value := m.value(opt, paneID)
+		if value == "" {
+			continue
 		}
 		if _, err := t.runWithSocket(ctx, socket,
 			"set-option", "-p", "-t", paneID, opt, value); err != nil {
@@ -565,7 +613,7 @@ func (t *tmuxClient) setPaneSlot(ctx context.Context, paneID string, slot int) e
 // that guarantee survive a fourth mark: reversing a hand-written list is a step
 // a future edit can forget, and the forgetting looks like nothing.
 //
-// It is used when releasing an acquired pane. Clearing all three, rather than
+// It is used when releasing an acquired pane. Clearing every mark, rather than
 // only the slot, is the truthful state: we no longer own the pane. Leaving
 // @mcp_owner=acquired behind would keep the pane looking like ours to every
 // later read of the registry, while to the user it is an ordinary shell.
@@ -620,7 +668,21 @@ func (t *tmuxClient) SplitPane(ctx context.Context, paneID, direction string, si
 		// which is exactly the split a version-sensitive flag produces.
 		length = strconv.Itoa(size) + "%"
 	}
-	return t.splitPaneLength(ctx, paneID, direction, length)
+	cp, err := t.splitPaneLength(ctx, paneID, direction, length)
+	if err != nil {
+		return nil, err
+	}
+	// The mark's error is deliberately dropped: a split that worked must not be
+	// reported as a failure because its registry markers did not stick. The pane
+	// is real and usable either way; what it loses is its record, so nothing
+	// reuses it and close-pane refuses to touch it — a pane the user has to
+	// close by hand, which is a smaller harm than no pane at all. It is not
+	// logged either: this server speaks JSON-RPC on stdout and shares the host
+	// agent's stderr, where a stray line is noise in someone else's log.
+	socket, _ := parseTarget(paneID)
+	_, bare := parseTarget(cp.PaneID)
+	_ = t.markPaneOwned(ctx, socket, bare)
+	return cp, nil
 }
 
 // splitPaneLength is SplitPane with the -l value given verbatim: "N%" for a
@@ -652,15 +714,8 @@ func (t *tmuxClient) splitPaneLength(ctx context.Context, paneID, direction, len
 		// would never have been noticed leaking.
 		return nil, fmt.Errorf("unexpected tmux output: %q", scrubIDs(out))
 	}
-	// The mark's error is deliberately dropped: a split that worked must not be
-	// reported as a failure because its registry markers did not stick. The pane
-	// is real and usable either way; what it loses is its record, so slot
-	// resolution will not reuse it and close-pane will refuse to touch it — a
-	// pane the user has to close by hand, which is a smaller harm than no pane at
-	// all. It is not logged either: this server speaks JSON-RPC on stdout and
-	// shares the host agent's stderr, where a stray line is noise in someone
-	// else's log.
-	_ = t.markPaneOwned(ctx, socket, parts[0])
+	// No mark is written here. Each caller writes the ones it needs: SplitPane
+	// the owner, OpenBeside everything a beside slot carries before its claim.
 
 	prefix := ""
 	if socket != "" {
@@ -812,22 +867,45 @@ type paneRecord struct {
 	// Agent is the agent pane this helper was opened for, or empty when the pane
 	// carries no stamp. Only the agent grid reads it. See paneOptAgent.
 	Agent paneRef
+
+	// Session is the agent session the slot belongs to, as its opaque mark, or
+	// empty when the pane carries none. See paneOptSession.
+	Session string
+
+	// Kind is the kind of slot the pane was opened as, or empty when the pane
+	// carries no kind mark. See paneOptKind.
+	Kind paneKind
 }
 
-// registryFormat is the tmux format string both registry readers use. Keeping
+// paneKind is the kind of slot a pane was opened as. It is stored when the pane
+// is opened and never derived from where the pane is now.
+type paneKind string
+
+const (
+	paneBeside   paneKind = "beside"   // split beside the agent, in the agent's window
+	paneWindow   paneKind = "window"   // a window (herdr: a tab) of its own
+	paneIsolated paneKind = "isolated" // in this server's namespace, in no window
+)
+
+// ownedKind reports whether a kind mark names a kind of visible slot this
+// binary implements. A record with any other value is a later version's, and
+// is left alone for the reason parseRegistryLine gives for an unknown owner.
+func ownedKind(k paneKind) bool { return k == paneBeside || k == paneWindow }
+
+// registryFormat is the tmux format string every registry reader uses. Keeping
 // it in one place is what makes the witness impossible to drop from one of
-// them: there is a single expression naming all three option variables, and it
-// always names paneOptWitness alongside the other two.
+// them: there is a single expression naming every option variable, and it
+// always names paneOptWitness alongside the others.
 //
-// The agent stamp is the last field, so every field before it keeps the place
-// it has always had.
+// New fields go at the end, so every field before them keeps the place it has
+// always had.
 func registryFormat() string {
-	return fmt.Sprintf("#{pane_id}\t#{%s}\t#{%s}\t#{%s}\t#{pane_dead}\t#{%s}",
-		paneOptWitness, paneOptOwner, paneOptSlot, paneOptAgent)
+	return fmt.Sprintf("#{pane_id}\t#{%s}\t#{%s}\t#{%s}\t#{pane_dead}\t#{%s}\t#{%s}\t#{%s}",
+		paneOptWitness, paneOptOwner, paneOptSlot, paneOptAgent, paneOptSession, paneOptKind)
 }
 
 // registryFields is how many tab-separated fields registryFormat produces.
-const registryFields = 6
+const registryFields = 8
 
 // parseRegistryLine turns one line of registryFormat output into a record.
 // ok is false when the line is malformed or when the pane carries no valid
@@ -851,6 +929,7 @@ func parseRegistryLine(line, prefix string) (paneRecord, bool) {
 		return paneRecord{}, false
 	}
 	paneID, witness, owner, slotField, dead, agent := parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
+	session, kind := strings.TrimSpace(parts[6]), paneKind(strings.TrimSpace(parts[7]))
 	if paneID == "" || witness != paneID {
 		return paneRecord{}, false
 	}
@@ -867,11 +946,13 @@ func parseRegistryLine(line, prefix string) (paneRecord, bool) {
 		slot = 0
 	}
 	rec := paneRecord{
-		Ref:   newPaneRef(prefix + paneID),
-		Owner: owner,
-		Slot:  slot,
-		Dead:  dead == "1",
-		Seq:   paneSeq(paneID),
+		Ref:     newPaneRef(prefix + paneID),
+		Owner:   owner,
+		Slot:    slot,
+		Dead:    dead == "1",
+		Seq:     paneSeq(paneID),
+		Session: session,
+		Kind:    kind,
 	}
 	// The stamp names a pane on the same server as the pane carrying it, and a
 	// value that is not a pane id is no stamp at all.
@@ -882,7 +963,7 @@ func parseRegistryLine(line, prefix string) (paneRecord, bool) {
 }
 
 // paneRegistryAround returns every pane in the window CONTAINING the given
-// target that carries a valid registry record. One tmux call, six format
+// target that carries a valid registry record. One tmux call, eight format
 // variables.
 //
 // The target is a pane, not a window, and that is what lets a window id stay out
@@ -1174,6 +1255,9 @@ func (b *tmuxBackend) scanNamespace(ctx context.Context) ([]paneRef, map[paneRef
 		}
 		panes = append(panes, newPaneRef(headlessPrefix+bareID))
 		if rec, ok := parseRegistryLine(rest, headlessPrefix); ok {
+			// Where a pane lives is what makes it isolated, so its kind is
+			// that, whatever marks it carries.
+			rec.Kind = paneIsolated
 			records[rec.Ref] = rec
 		}
 	}
@@ -1406,7 +1490,12 @@ type Backend interface {
 
 	// ---- Structure ----
 
-	OpenBeside(ctx context.Context, place placement) (paneRef, error)
+	// OpenBeside splits place.Anchor and, before returning, writes every mark
+	// a beside slot carries except its slot: the witness, owner "agent", the
+	// session mark of s, kind "beside", and s's pane as the agent stamp. A
+	// crash before the claim therefore leaves a pane this session can sweep. A
+	// pane whose marks could not be written is closed and the error returned.
+	OpenBeside(ctx context.Context, place placement, s agentSession) (paneRef, error)
 
 	// OpenIsolated creates a pane with no window, inside a namespace that
 	// belongs to this server. It writes no registry marks: Claim is the single
@@ -1424,14 +1513,27 @@ type Backend interface {
 	// Siblings lists every pane sharing a window with the given one, geometry
 	// included. A failure here DEGRADES rather than being fatal — slot 4 and up
 	// split the agent rather than a helper — which is why it is separate from
-	// Records, whose failure is fatal to a resolution.
+	// AgentRecords, whose failure is fatal to a resolution.
 	Siblings(ctx context.Context, of paneRef) ([]paneInfo, error)
 
-	// Records is the witnessed registry of the window around the given pane.
-	Records(ctx context.Context, of paneRef) (map[paneRef]paneRecord, error)
+	// AgentRecords is every witnessed, agent-owned record on the main
+	// multiplexer server whose session mark equals s, slotted or not, with
+	// Kind set from the kind mark. Records with no session mark, or another
+	// session's, are absent. Every read error is returned; a corrupt owners
+	// file is an error, not empty.
+	//
+	// It is the read every slot decision is made from. It is not scoped to a
+	// window: a slot is this session's wherever it is.
+	AgentRecords(ctx context.Context, s agentSession) (map[paneRef]paneRecord, error)
+
+	// WindowRecords is the witnessed registry of the window around the given
+	// pane, every session's records included, each with its Session and Kind.
+	// Only the agent grid reads it: it is the one question that is about a
+	// window rather than about this session's slots.
+	WindowRecords(ctx context.Context, of paneRef) (map[paneRef]paneRecord, error)
 
 	// IsolatedRecords is the witnessed registry of this server's isolated
-	// namespace — the same question Records answers, asked of the panes nobody
+	// namespace — the same question AgentRecords answers, asked of the panes nobody
 	// can see. It DEGRADES: an unreadable namespace answers "empty", because
 	// resolution consults it on the way past and its caller is about to create
 	// a pane either way.
@@ -1450,7 +1552,9 @@ type Backend interface {
 
 	// ---- Registry writes ----
 
-	// Claim writes the ownership marks in the order the backend chooses.
+	// Claim gives a pane its slot. On a pane an open call has already marked it
+	// writes the slot marker after everything else; on an isolated pane, which
+	// OpenIsolated leaves unmarked, it writes the witness and owner first.
 	Claim(ctx context.Context, p paneRef, owner string, slot int) error
 
 	// SetSlot sets or (slot <= 0) unsets ONLY the slot marker on an
@@ -1602,7 +1706,7 @@ func (b *tmuxBackend) Self(_ context.Context) (paneRef, error) {
 // and losing it. The border between the two panes is a cell of the anchor's that
 // neither pane gets, which is why it is taken off first. If the anchor cannot be
 // measured the percentage is passed as it is.
-func (b *tmuxBackend) OpenBeside(ctx context.Context, place placement) (paneRef, error) {
+func (b *tmuxBackend) OpenBeside(ctx context.Context, place placement, s agentSession) (paneRef, error) {
 	length := ""
 	if place.SizePercent > 0 {
 		length = strconv.Itoa(place.SizePercent) + "%"
@@ -1620,7 +1724,23 @@ func (b *tmuxBackend) OpenBeside(ctx context.Context, place placement) (paneRef,
 	if err != nil {
 		return paneRef{}, err
 	}
-	return newPaneRef(cp.PaneID), nil
+	pane := newPaneRef(cp.PaneID)
+	marks := paneMarks{owner: ownerAgent, session: s.mark(), kind: paneBeside}
+	if !s.pane.empty() {
+		_, marks.agent = parseTarget(s.pane.target())
+	}
+	socket, bareID := parseTarget(cp.PaneID)
+	if err := b.c.markPaneOwnedAs(ctx, socket, bareID, marks); err != nil {
+		// A pane with no session mark belongs to nobody: no call of this
+		// session would ever reach it again. It is closed on a context the
+		// caller's cancellation does not reach, because a cancelled caller is
+		// the likeliest reason the marks did not stick.
+		undoCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), partialMarkUndoTimeout)
+		defer cancel()
+		_ = b.c.KillPane(undoCtx, cp.PaneID)
+		return paneRef{}, err
+	}
+	return pane, nil
 }
 
 // OpenIsolated names the session after the namespace and a fresh uuid, so two
@@ -1663,8 +1783,41 @@ func (b *tmuxBackend) Siblings(ctx context.Context, of paneRef) ([]paneInfo, err
 	return infos, nil
 }
 
-func (b *tmuxBackend) Records(ctx context.Context, of paneRef) (map[paneRef]paneRecord, error) {
+func (b *tmuxBackend) WindowRecords(ctx context.Context, of paneRef) (map[paneRef]paneRecord, error) {
 	return b.c.paneRegistryAround(ctx, of.target())
+}
+
+// AgentRecords reads every pane on the main tmux server in one list-panes -a,
+// with the same format and the same witness rule as every other registry read,
+// and keeps the records of this session: owner "agent", a kind this binary
+// implements, and a session mark equal to s's. A session with no mark owns
+// nothing, so it is answered empty after the read, which still reports a
+// server that cannot be reached.
+//
+// The read is server-wide on purpose. A window slot lives in a window of its
+// own, and a beside slot the user moved is somewhere else too; the session
+// mark is what makes a pane this session's, not where it is.
+func (b *tmuxBackend) AgentRecords(ctx context.Context, s agentSession) (map[paneRef]paneRecord, error) {
+	if b.noWindow {
+		return map[paneRef]paneRecord{}, nil
+	}
+	out, err := b.c.run(ctx, "list-panes", "-a", "-F", registryFormat())
+	if err != nil {
+		return nil, err
+	}
+	reg := map[paneRef]paneRecord{}
+	mark := s.mark()
+	if mark == "" {
+		return reg, nil
+	}
+	for _, line := range strings.Split(out, "\n") {
+		rec, ok := parseRegistryLine(line, "")
+		if !ok || rec.Owner != ownerAgent || rec.Session != mark || !ownedKind(rec.Kind) {
+			continue
+		}
+		reg[rec.Ref] = rec
+	}
+	return reg, nil
 }
 
 // IsolatedRecords is the RESOLUTION view, and it is forgiving on purpose.
@@ -1703,9 +1856,14 @@ func (b *tmuxBackend) IsolatedPanes(ctx context.Context) ([]paneRef, error) {
 // Claim splits the handle back into socket and bare id, which is the step that
 // used to happen in policy: markPaneOwnedAs takes them separately because its
 // original callers are mid-creation and hold both.
+//
+// It writes the witness and the owner again before the slot. On a pane an open
+// call marked they are already there, and writing the same values again keeps
+// the order of every prefix; on an isolated pane they are the first marks it
+// gets.
 func (b *tmuxBackend) Claim(ctx context.Context, p paneRef, owner string, slot int) error {
 	socket, bareID := parseTarget(p.target())
-	return b.c.markPaneOwnedAs(ctx, socket, bareID, owner, slot)
+	return b.c.markPaneOwnedAs(ctx, socket, bareID, paneMarks{owner: owner, slot: slot})
 }
 
 func (b *tmuxBackend) SetSlot(ctx context.Context, p paneRef, slot int) error {

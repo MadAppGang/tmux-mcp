@@ -890,9 +890,10 @@ func TestNoIdReachesAnyContentBlock(t *testing.T) {
 	scan("notifications/claude/channel", payload)
 
 	// Teardown, whose per-pane detail strings are the closest thing this surface
-	// has to a free-text field. The self pane is marked into slot 3 first, so the
-	// refusal that names it is scanned too — it is the one refusal that has a
-	// real pane in hand while it writes its sentence.
+	// has to a free-text field. The self pane is first marked into slot 3 the
+	// way an outer agent's older server would have marked it: a record that
+	// carries no session, so this session neither closes nor names it, and the
+	// answer for slot 3 is scanned with a real pane in that state.
 	tmuxExec(t, "set-option", "-p", "-t", self, paneOptWitness, self)
 	tmuxExec(t, "set-option", "-p", "-t", self, paneOptOwner, ownerAgent)
 	tmuxExec(t, "set-option", "-p", "-t", self, paneOptSlot, "3")

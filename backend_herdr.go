@@ -45,6 +45,11 @@ type herdrBackend struct {
 	// backend built only to probe a pane, and then nothing is stamped.
 	layouts *herdrLayoutStore
 
+	// owners says which agent session each slot belongs to, and its kind, in a
+	// file of its own that older binaries never touch. See herdrOwners. It is
+	// nil in a backend built only to probe a pane.
+	owners *herdrOwners
+
 	// iso serves isolated slots, or is nil when tmux is not installed.
 	iso *tmuxBackend
 
@@ -83,6 +88,7 @@ func newHerdrBackend() (*herdrBackend, error) {
 		bin:     herdrBin(),
 		reg:     &herdrRegistry{path: path},
 		layouts: &herdrLayoutStore{path: herdrLayoutPath(path)},
+		owners:  &herdrOwners{path: herdrOwnersPath(path)},
 	}
 	if wd, err := os.Getwd(); err == nil {
 		b.cwd = wd
@@ -316,15 +322,17 @@ func (b *herdrBackend) Self(_ context.Context) (paneRef, error) {
 
 // ---- Structure ----
 
-// OpenBeside splits the anchor and records the new pane as agent-owned at
-// once, before policy claims it for a slot, for the reason SplitPane marks its
-// pane under tmux: a pane that exists with no record of ours is the user's,
-// and a server that dies between the two steps must not leave one behind.
+// OpenBeside splits the anchor and, before policy claims the new pane for a
+// slot, records it in the order the port asks for: the registry record (owner
+// "agent"), then this session's owners entry (kind "beside"), then the agent
+// stamp in the layout store. A server that dies after the owners entry leaves
+// a pane this session can sweep; one that dies before it leaves a pane that
+// belongs to nobody, which the user closes.
 //
 // herdr's --ratio is the ANCHOR's share of the split, so it is the complement
 // of the new pane's SizePercent. --no-focus keeps the user's cursor where it
 // was, which is the job -d does under tmux.
-func (b *herdrBackend) OpenBeside(ctx context.Context, place placement) (paneRef, error) {
+func (b *herdrBackend) OpenBeside(ctx context.Context, place placement, s agentSession) (paneRef, error) {
 	direction := "down"
 	if place.Axis == splitBeside {
 		direction = "right"
@@ -345,11 +353,30 @@ func (b *herdrBackend) OpenBeside(ctx context.Context, place placement) (paneRef
 	if res.Pane.PaneID == "" {
 		return paneRef{}, errors.New("the split reported no new pane")
 	}
-	// A failed write is not reported here. Policy claims the pane next, which
-	// writes the same record again, and closes a new pane that ends up carrying
-	// no record at all.
+	pane := newPaneRef(res.Pane.PaneID)
+	// A failed registry write is not reported here. Policy claims the pane
+	// next, which writes the same record again, and closes the pane when that
+	// fails too.
 	_ = b.reg.upsert(herdrEntry{PaneID: res.Pane.PaneID, TerminalID: res.Pane.TerminalID, Owner: ownerAgent})
-	return newPaneRef(res.Pane.PaneID), nil
+	owner := herdrOwner{
+		PaneID: res.Pane.PaneID, TerminalID: res.Pane.TerminalID,
+		AgentSession: s.mark(), Kind: string(paneBeside),
+	}
+	if err := b.owners.upsert(func() (map[string]string, error) { return b.livePanes(ctx) }, owner); err != nil {
+		// Without its owners entry the pane is nobody's, and no later call of
+		// this session would reach it. It is closed on a context the caller's
+		// cancellation does not reach.
+		undoCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), partialMarkUndoTimeout)
+		defer cancel()
+		_ = b.Close(undoCtx, pane)
+		return paneRef{}, err
+	}
+	// The stamp only lets the pane into this agent's grid; a pane without one
+	// is kept out of every grid, which is the safe direction.
+	if !s.pane.empty() {
+		_ = b.SetAgentPane(ctx, pane, s.pane)
+	}
+	return pane, nil
 }
 
 func (b *herdrBackend) OpenIsolated(ctx context.Context) (paneRef, error) {
@@ -370,6 +397,7 @@ func (b *herdrBackend) Close(ctx context.Context, p paneRef) error {
 		return err
 	}
 	_ = b.reg.remove(p.target())
+	_ = b.owners.remove(p.target())
 	return nil
 }
 
@@ -386,9 +414,10 @@ func (b *herdrBackend) Siblings(ctx context.Context, of paneRef) ([]paneInfo, er
 	return herdrPaneInfos(tab), nil
 }
 
-// Records is the witnessed registry of the tab around a pane: the state file's
-// records that herdr still confirms, narrowed to the panes in that tab.
-func (b *herdrBackend) Records(ctx context.Context, of paneRef) (map[paneRef]paneRecord, error) {
+// WindowRecords is the witnessed registry of the tab around a pane: the state
+// file's records that herdr still confirms, narrowed to the panes in that tab,
+// each with the session and kind its owners entry gives it.
+func (b *herdrBackend) WindowRecords(ctx context.Context, of paneRef) (map[paneRef]paneRecord, error) {
 	tab, err := b.layout(ctx, of.target())
 	if err != nil {
 		return nil, err
@@ -406,19 +435,93 @@ func (b *herdrBackend) Records(ctx context.Context, of paneRef) (map[paneRef]pan
 			stamps[a.PaneID] = a
 		}
 	}
+	owners, err := b.ownersByPane()
+	if err != nil {
+		return nil, err
+	}
 	reg := make(map[paneRef]paneRecord, len(entries))
 	for _, e := range entries {
 		if _, inTab := tab[e.PaneID]; !inTab {
 			continue
 		}
-		ref := newPaneRef(e.PaneID)
-		rec := paneRecord{Ref: ref, Owner: e.Owner, Slot: e.Slot, Seq: herdrSeq(e.PaneID)}
-		if a, ok := stamps[e.PaneID]; ok && a.TerminalID == e.TerminalID && a.Agent != "" {
-			rec.Agent = newPaneRef(a.Agent)
-		}
-		reg[ref] = rec
+		rec := herdrRecord(e, stamps, owners)
+		reg[rec.Ref] = rec
 	}
 	return reg, nil
+}
+
+// AgentRecords is the registry's confirmed records that this session's owners
+// entries name, wherever their panes are.
+//
+// The two files are read one after the other, each under its own lock and
+// never both at once. The registry's records come from validFrom, which takes
+// herdr's pane list inside the registry lock, so they are confirmed against a
+// list at least as new as anything another server has registered. The owners
+// entries are then matched to them by pane id AND terminal id, so an entry
+// whose pane herdr gave a new terminal since does not count. This read never
+// prunes the owners file; its writers do.
+//
+// Every error is returned: from the registry, from herdr's pane list, from the
+// owners file and from the layout store. A read that failed must not look like
+// a session with no slots.
+func (b *herdrBackend) AgentRecords(ctx context.Context, s agentSession) (map[paneRef]paneRecord, error) {
+	entries, err := b.reg.validFrom(func() (map[string]string, error) { return b.livePanes(ctx) })
+	if err != nil {
+		return nil, err
+	}
+	owners, err := b.ownersByPane()
+	if err != nil {
+		return nil, err
+	}
+	file, err := b.layouts.read()
+	if err != nil {
+		return nil, err
+	}
+	stamps := map[string]herdrAgentStamp{}
+	for _, a := range file.Agents {
+		stamps[a.PaneID] = a
+	}
+	reg := map[paneRef]paneRecord{}
+	mark := s.mark()
+	if mark == "" {
+		return reg, nil
+	}
+	for _, e := range entries {
+		rec := herdrRecord(e, stamps, owners)
+		if rec.Owner != ownerAgent || rec.Session != mark || !ownedKind(rec.Kind) {
+			continue
+		}
+		reg[rec.Ref] = rec
+	}
+	return reg, nil
+}
+
+// ownersByPane reads the owners file into a map by pane id.
+func (b *herdrBackend) ownersByPane() (map[string]herdrOwner, error) {
+	entries, err := b.owners.read()
+	if err != nil {
+		return nil, err
+	}
+	byPane := make(map[string]herdrOwner, len(entries))
+	for _, o := range entries {
+		byPane[o.PaneID] = o
+	}
+	return byPane, nil
+}
+
+// herdrRecord is one confirmed registry entry as a record: owner and slot from
+// the registry, the agent stamp from the layout store and the session and kind
+// from the owners file, each believed only while it names the same terminal.
+func herdrRecord(e herdrEntry, stamps map[string]herdrAgentStamp, owners map[string]herdrOwner) paneRecord {
+	ref := newPaneRef(e.PaneID)
+	rec := paneRecord{Ref: ref, Owner: e.Owner, Slot: e.Slot, Seq: herdrSeq(e.PaneID)}
+	if a, ok := stamps[e.PaneID]; ok && a.TerminalID == e.TerminalID && a.Agent != "" {
+		rec.Agent = newPaneRef(a.Agent)
+	}
+	if o, ok := owners[e.PaneID]; ok && o.TerminalID == e.TerminalID {
+		rec.Session, rec.Kind = o.AgentSession, paneKind(o.Kind)
+	}
+	return rec
 }
 
 func (b *herdrBackend) IsolatedRecords(ctx context.Context) (map[paneRef]paneRecord, error) {
@@ -462,11 +565,19 @@ func (b *herdrBackend) SetSlot(ctx context.Context, p paneRef, slot int) error {
 	return b.reg.setSlot(p.target(), slot)
 }
 
+// ClearMarks forgets the pane: its registry record first, then its owners
+// entry, the reverse of the order they were written in.
 func (b *herdrBackend) ClearMarks(ctx context.Context, p paneRef) error {
 	if isolatedRef(p) {
 		return b.iso.ClearMarks(ctx, p)
 	}
-	return b.reg.remove(p.target())
+	if err := b.reg.remove(p.target()); err != nil {
+		return err
+	}
+	if b.owners == nil {
+		return nil
+	}
+	return b.owners.remove(p.target())
 }
 
 // ---- IO ----
@@ -794,18 +905,15 @@ func (b *herdrBackend) Window(ctx context.Context, of paneRef) (windowInfo, erro
 }
 
 // SetGridMode records or removes this agent's mode for its tab, and drops
-// every record herdr no longer confirms on the way past.
+// every record herdr no longer confirms on the way past, against a pane list
+// taken inside the store's lock.
 func (b *herdrBackend) SetGridMode(ctx context.Context, of paneRef, on bool) error {
 	pane, err := b.paneGet(ctx, of.target())
 	if err != nil {
 		return err
 	}
-	live, err := b.livePanes(ctx)
-	if err != nil {
-		return err
-	}
-	return b.layouts.update(func(f *herdrLayoutFile) {
-		f.prune(live)
+	live := func() (map[string]string, error) { return b.livePanes(ctx) }
+	return b.layouts.updatePruned(live, func(f *herdrLayoutFile) {
 		tabs := f.Tabs[:0]
 		for _, t := range f.Tabs {
 			if t.AgentPaneID != pane.PaneID {
@@ -823,7 +931,9 @@ func (b *herdrBackend) SetGridMode(ctx context.Context, of paneRef, on bool) err
 }
 
 // SetAgentPane records which agent a helper belongs to, witnessed by the
-// helper's terminal id. Isolated panes are never stamped: they are in no tab.
+// helper's terminal id, and prunes the store on the way past against a pane
+// list taken inside its lock. Isolated panes are never stamped: they are in no
+// tab.
 func (b *herdrBackend) SetAgentPane(ctx context.Context, p, agent paneRef) error {
 	if isolatedRef(p) {
 		return nil
@@ -832,12 +942,8 @@ func (b *herdrBackend) SetAgentPane(ctx context.Context, p, agent paneRef) error
 	if err != nil {
 		return err
 	}
-	live, err := b.livePanes(ctx)
-	if err != nil {
-		return err
-	}
-	return b.layouts.update(func(f *herdrLayoutFile) {
-		f.prune(live)
+	live := func() (map[string]string, error) { return b.livePanes(ctx) }
+	return b.layouts.updatePruned(live, func(f *herdrLayoutFile) {
 		agents := f.Agents[:0]
 		for _, a := range f.Agents {
 			if a.PaneID != pane.PaneID {
@@ -1053,8 +1159,9 @@ func (r *herdrRebuild) moveOut(ctx context.Context, i int) error {
 }
 
 // move runs one pane move of cell i's pane, with --no-focus, and follows the
-// pane if herdr gives it a new identity: the registry record and the agent
-// stamp are carried over, and the rename is reported to the caller.
+// pane if herdr gives it a new identity: the registry record, the owners entry
+// and the agent stamp are carried over, and the rename is reported to the
+// caller.
 func (r *herdrRebuild) move(ctx context.Context, i int, args ...string) (herdrMoveResult, error) {
 	var res herdrMoveResult
 	full := append([]string{"pane", "move", r.ids[i]}, args...)
@@ -1068,6 +1175,7 @@ func (r *herdrRebuild) move(ctx context.Context, i int, args ...string) (herdrMo
 	if now := res.MoveResult.Pane.PaneID; now != "" && now != r.ids[i] {
 		term := res.MoveResult.Pane.TerminalID
 		_ = r.b.reg.rename(r.ids[i], now, term)
+		_ = r.b.owners.rename(r.ids[i], now, term)
 		_ = r.b.layouts.renamePane(r.ids[i], now, term)
 		r.ids[i] = now
 		if r.renamed == nil {

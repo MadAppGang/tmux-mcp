@@ -142,3 +142,19 @@ func wmesgIsInput(kp *unix.KinfoProc) bool {
 	wmesg := strings.TrimSpace(string(out))
 	return wmesg == "ttyin" || strings.HasPrefix(wmesg, "ttyin")
 }
+
+// processStartValue is when a process started, as the kernel records it:
+// kinfo_proc's p_starttime, written as its seconds and microseconds. It is
+// returned raw and only ever compared, never converted. A pid the kernel does
+// not report, or reports for another process, is an error.
+func processStartValue(pid int) (string, error) {
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		return "", fmt.Errorf("sysctl kern.proc.pid %d: %w", pid, err)
+	}
+	if int(kp.Proc.P_pid) != pid || kp.Proc.P_starttime.Sec <= 0 {
+		return "", fmt.Errorf("no start time is recorded for process %d", pid)
+	}
+	t := kp.Proc.P_starttime
+	return fmt.Sprintf("%d.%06d", t.Sec, t.Usec), nil
+}

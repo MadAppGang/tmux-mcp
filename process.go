@@ -222,3 +222,7 @@ func foregroundOfGroup(members []procInfo, pgid int) (pid int, comm string) {
 	}
 	return pid, comm
 }
+
+// errStartUnsupported is what processStartValue returns on a platform where a
+// process's start time cannot be read.
+var errStartUnsupported = errors.New("process start time lookup is unsupported on this platform")

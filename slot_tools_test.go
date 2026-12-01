@@ -455,8 +455,9 @@ func flattenPane(captured string) string {
 //
 // The acquired subtest is a slot 1 held by a legacy ownerAcquired record, the
 // mark an older version of this server left on a shell it adopted. The record
-// is written by hand. Such a pane is not typed into at all now: resolution
-// drops the record and opens a pane of its own. The subtest asserts all three
+// is written by hand. Such a pane is not typed into at all now: the record
+// belongs to no session, so resolution leaves it as it is and opens a pane of
+// its own. The subtest asserts all three
 // properties of that at once, because any two of them can be satisfied by
 // something wrong: the user's line SURVIVES (so no C-u), the line was NOT
 // SUBMITTED (so no "clear" appended and Enter pressed on it), and the coaching
@@ -525,11 +526,7 @@ func TestWriteToDisplayClearRespectsPaneOwnership(t *testing.T) {
 		if flat := flattenPane(c.callToolText(t, "capture-pane", map[string]any{})); !strings.Contains(flat, "COACH-TEXT") {
 			t.Errorf("the coaching text did not reach slot 1; it holds:\n%s", flat)
 		}
-		for _, opt := range []string{paneOptSlot, paneOptOwner, paneOptWitness} {
-			if got := tmuxExec(t, "display-message", "-t", usersPane, "-p", "#{"+opt+"}"); got != "" {
-				t.Errorf("%s is still %q on the user's pane; the legacy record must be dropped", opt, got)
-			}
-		}
+		assertLegacyAcquiredUntouched(t, usersPane, slotDefault)
 	})
 
 	t.Run("created", func(t *testing.T) {
@@ -755,35 +752,43 @@ func TestClosePaneKillsAgentPane(t *testing.T) {
 	}
 }
 
-// TestClosePaneReleasesAcquired is the half that matters.
+// TestClosePaneLeavesLegacyAcquired is a slot 1 held by an ownerAcquired
+// record: a pane the user opened, taken over by an older version of this
+// server that adopted idle shells. The record is written by hand here because
+// nothing in this version writes one.
 //
-// An ownerAcquired record names a pane the user opened, written by an older
-// version of this server that adopted idle shells. The record is written by
-// hand here because nothing in this version writes one. Closing such a pane
-// must give it back — pane intact, every marker removed — because killing it
-// is the one unrecoverable action in this design. All three markers go, not
-// just the slot: a leftover @mcp_owner=acquired would keep the pane looking
-// like ours to every later read of the registry.
-func TestClosePaneReleasesAcquired(t *testing.T) {
+// Such a record says nothing about which agent session wrote it, so it belongs
+// to no session. close-pane finds nothing in slot 1 and leaves the pane and its
+// marks exactly as they were; killing it would be the one unrecoverable action
+// in this design, and releasing it would be acting on a pane this session never
+// owned. The user closes it.
+func TestClosePaneLeavesLegacyAcquired(t *testing.T) {
 	c, self := agentPaneFixture(t)
 
 	usersPane := tmuxExec(t, "split-window", "-d", "-t", self, "-P", "-F", "#{pane_id}")
 	waitForPaneIdle(t, usersPane)
 	markLegacyAcquired(t, usersPane, slotDefault)
-	if got := slotPaneID(t, self, 1); got != usersPane {
-		t.Fatalf("the hand-written record is not read as slot 1: slot 1 is %s, want %s", got, usersPane)
-	}
 
 	entries := closedEntries(t, c, map[string]any{})
-	if len(entries) != 1 || entries[0]["action"] != actionReleased {
-		t.Fatalf("close-pane answered %v, want a single action:%q entry", entries, actionReleased)
+	if len(entries) != 1 || entries[0]["action"] != actionNone {
+		t.Fatalf("close-pane answered %v, want a single action:%q entry", entries, actionNone)
 	}
 	if !paneExists(t, usersPane) {
-		t.Fatal("close-pane destroyed a pane the user opened; an acquired record may only be released")
+		t.Fatal("close-pane destroyed a pane the user opened")
 	}
-	for _, opt := range []string{paneOptSlot, paneOptOwner, paneOptWitness} {
-		if got := tmuxExec(t, "display-message", "-t", usersPane, "-p", "#{"+opt+"}"); got != "" {
-			t.Errorf("%s is still set to %q on the released pane; all three markers must go", opt, got)
+	assertLegacyAcquiredUntouched(t, usersPane, slotDefault)
+}
+
+// assertLegacyAcquiredUntouched checks that a pane under a hand-written legacy
+// acquired record still carries all three marks as they were written.
+func assertLegacyAcquiredUntouched(t *testing.T, pane string, slot int) {
+	t.Helper()
+	for opt, want := range map[string]string{
+		paneOptWitness: pane, paneOptOwner: ownerAcquired, paneOptSlot: strconv.Itoa(slot),
+	} {
+		if got := tmuxExec(t, "display-message", "-t", pane, "-p", "#{"+opt+"}"); got != want {
+			t.Errorf("%s on the user's pane is %q, want %q: a record no session owns is left as it was",
+				opt, got, want)
 		}
 	}
 }
@@ -800,62 +805,39 @@ func markLegacyAcquired(t *testing.T, pane string, slot int) {
 	tmuxExec(t, "set-option", "-p", "-t", pane, paneOptSlot, strconv.Itoa(slot))
 }
 
-// TestClosePaneRefusesSelfPane is the regression for the one hole every other
-// path had already closed — and the rewrite is the point of it.
+// TestClosePaneRefusesSelfPane is close-pane on a slot whose marks are on the
+// pane this server runs in.
 //
 // The fixture is the ordinary nested case, not a contrivance: an outer agent's
-// open-pane creates a pane, marks it agent-owned in slot 1 and titles it
-// "agent"; a subagent's server is started inside that pane and inherits
-// TMUX_PANE. From the inner server the pane is indistinguishable from a helper —
-// the witness matches, the owner is "agent", the title says so — which is exactly
-// why the record cannot be the thing that authorises the close. The markers are
-// written with raw tmux because the outer server is not part of this test.
+// open-pane creates a pane and marks it as its slot 1; a subagent's server is
+// started inside that pane and inherits TMUX_PANE. From the inner server the
+// pane looks like a helper — the witness matches and the owner is "agent" —
+// which is exactly why no record can be the thing that authorises the close.
+// The marks are written with raw tmux because the outer server is not part of
+// this test, and they even carry this server's own session, which no write of
+// this version ever puts on the server's own pane.
 //
-// It used to drive close-pane({paneId}), the branch that went straight from "a
-// record exists" to KillPane. That argument is gone, so the guard's only
-// remaining route is the SLOT path: close-pane({slot:1}) on a server whose own
-// pane carries slot 1's marks. Deleting the old test with the old argument would
-// have left the guard live and untested — which is how a guard rots.
-//
-// The refusal must name the slot and must NOT name kill-pane, a tool this
-// release deletes: an error that points at something which does not exist is the
-// same failure as an error that says only "no".
+// Resolution never takes the server's own pane as a slot, so slot 1 holds
+// nothing of this session's: close-pane answers "none" and the pane, and the
+// marks on it, are left exactly as they were. Behind that, closeHelperLocked
+// still refuses the server's own pane outright.
 func TestClosePaneRefusesSelfPane(t *testing.T) {
 	c, self := agentPaneFixture(t)
 
-	tmuxExec(t, "set-option", "-p", "-t", self, paneOptWitness, self)
-	tmuxExec(t, "set-option", "-p", "-t", self, paneOptOwner, ownerAgent)
+	markSessionPane(t, self, directServerSession(t))
 	tmuxExec(t, "set-option", "-p", "-t", self, paneOptSlot, "1")
 
 	entries := closedEntries(t, c, map[string]any{"slot": 1})
-	if len(entries) != 1 {
-		t.Fatalf("expected one entry, got %v", entries)
-	}
-	if entries[0]["action"] != actionError {
-		t.Fatalf("close-pane({slot:1}) on the server's own pane answered action %v, want %q",
-			entries[0]["action"], actionError)
-	}
-	detail, _ := entries[0]["detail"].(string)
-	if !strings.Contains(detail, "slot 1 is the pane this server is running in") {
-		t.Errorf("the refusal does not explain that this is the server's own pane, so it reads "+
-			"like an ordinary failure instead: %q", detail)
-	}
-	if strings.Contains(detail, "kill-pane") {
-		t.Errorf("the refusal points at kill-pane, which this release deletes: %q", detail)
-	}
-	if idInText.MatchString(detail) {
-		t.Errorf("the refusal carries a pane id, which reaches the model verbatim through "+
-			"detail: %q", detail)
+	if len(entries) != 1 || entries[0]["action"] != actionNone {
+		t.Fatalf("close-pane({slot:1}) answered %v, want a single action:%q entry", entries, actionNone)
 	}
 	if !paneExists(t, self) {
 		t.Fatal("close-pane killed the pane the server is running in — the agent destroyed its " +
 			"own session through the tool whose contract is that it is the safe closer")
 	}
-
-	// And the pane is still a working pane, not a husk: the server can answer for
-	// it. A kill that had already happened would fail this before the test ended.
-	if got := tmuxExec(t, "display-message", "-p", "-t", self, "#{pane_id}"); got != self {
-		t.Errorf("self pane reports id %q, want %s", got, self)
+	if got := tmuxExec(t, "display-message", "-p", "-t", self, "#{pane_id}\t#{"+paneOptSlot+"}"); got != self+"\t1" {
+		t.Errorf("the server's own pane reads %q after close-pane, want %q: it must be left as it was",
+			got, self+"\t1")
 	}
 }
 
@@ -940,44 +922,33 @@ func TestClosePaneReapsDeadPane(t *testing.T) {
 	}
 }
 
-// TestClosePaneAllReleasesAndKills covers slot:"all", which is the one call an
-// agent is told to make at the end of a session. It has to do both jobs in one
-// pass — destroy what the server made, hand back what a legacy acquired record
-// says it borrowed — and it must never touch the agent's own pane, which is the
-// pane the request arrived through.
-func TestClosePaneAllReleasesAndKills(t *testing.T) {
+// TestClosePaneAllKillsOwnAndLeavesLegacy covers slot:"all", which is the one
+// call an agent is told to make at the end of a session. It destroys what this
+// session made, leaves a legacy acquired record that belongs to no session as
+// it was, and never touches the agent's own pane, which is the pane the
+// request arrived through.
+func TestClosePaneAllKillsOwnAndLeavesLegacy(t *testing.T) {
 	c, self := agentPaneFixture(t)
 
 	// Slot 1: a pane of the user's under a legacy acquired record.
 	usersPane := tmuxExec(t, "split-window", "-d", "-t", self, "-P", "-F", "#{pane_id}")
 	waitForPaneIdle(t, usersPane)
 	markLegacyAcquired(t, usersPane, slotDefault)
-	if got := slotPaneID(t, self, 1); got != usersPane {
-		t.Fatalf("slot 1 is %s, want the user's pane %s", got, usersPane)
-	}
 
 	// Slot 2: created by the server.
 	madePane := openSlot(t, c, self, 2)
 
 	entries := closedEntries(t, c, map[string]any{"slot": "all"})
-	if len(entries) != 2 {
-		t.Fatalf("expected two entries, got %v", entries)
+	if len(entries) != 1 {
+		t.Fatalf("expected one entry, for slot 2, got %v", entries)
 	}
-	bySlot := map[int]string{}
-	for _, e := range entries {
-		slot, _ := e["slot"].(float64)
-		action, _ := e["action"].(string)
-		bySlot[int(slot)] = action
-	}
-	if bySlot[1] != actionReleased {
-		t.Errorf("slot 1 (the user's pane %s) got action %q, want %q", usersPane, bySlot[1], actionReleased)
-	}
-	if bySlot[2] != actionKilled {
-		t.Errorf("slot 2 (created pane %s) got action %q, want %q", madePane, bySlot[2], actionKilled)
+	if slot, _ := entries[0]["slot"].(float64); slot != 2 || entries[0]["action"] != actionKilled {
+		t.Errorf("close-pane all answered %v, want slot 2 %q", entries, actionKilled)
 	}
 	if !paneExists(t, usersPane) {
 		t.Error("slot:\"all\" destroyed the pane the user opened")
 	}
+	assertLegacyAcquiredUntouched(t, usersPane, slotDefault)
 	if paneExists(t, madePane) {
 		t.Error("slot:\"all\" left behind the pane the server created")
 	}
@@ -1049,16 +1020,11 @@ func TestListSlotsReportsWhatTheAgentHasOpen(t *testing.T) {
 		t.Fatal("the user's pane is gone, so 'list-slots does not report it' proves nothing")
 	}
 
-	// A stale slot marker on the agent's OWN pane is what a subagent inherits
-	// when it is started into an outer agent's helper. list-slots must neither
-	// report it — the agent would address slot 3 and type into its own session —
-	// nor leave it in place, because a record nobody clears goes on steering
-	// every later call. Reading the registry is mildly mutating for exactly this
-	// reason, which is why the tool carries no readOnlyHint.
-	//
-	// close-pane answers differently for the same record, and deliberately: there
-	// it becomes an entry saying "slot 3 is the pane this server is running in",
-	// because "none" would tell the agent the slot is free.
+	// A slot marker on the agent's OWN pane is what a subagent inherits when it
+	// is started into an outer agent's helper. list-slots must not report it —
+	// the agent would address slot 3 and type into its own session — and must
+	// not erase it either: it is the outer agent's slot, which that agent still
+	// lists, reuses and closes.
 	tmuxExec(t, "set-option", "-p", "-t", self, paneOptWitness, self)
 	tmuxExec(t, "set-option", "-p", "-t", self, paneOptOwner, ownerAgent)
 	tmuxExec(t, "set-option", "-p", "-t", self, paneOptSlot, "3")
@@ -1067,9 +1033,9 @@ func TestListSlotsReportsWhatTheAgentHasOpen(t *testing.T) {
 	if listingHasSlot(listed, 3) {
 		t.Errorf("list-slots reported slot 3, which is the agent's own pane: %v", listed)
 	}
-	if got := tmuxExec(t, "display-message", "-p", "-t", self, "#{"+paneOptSlot+"}"); got != "" {
-		t.Errorf("the agent's own pane still carries %s=%q after list-slots; the stale claim goes "+
-			"on steering every later resolution", paneOptSlot, got)
+	if got := tmuxExec(t, "display-message", "-p", "-t", self, "#{"+paneOptSlot+"}"); got != "3" {
+		t.Errorf("the agent's own pane carries %s=%q after list-slots, want the outer agent's \"3\" "+
+			"left as it was", paneOptSlot, got)
 	}
 }
 

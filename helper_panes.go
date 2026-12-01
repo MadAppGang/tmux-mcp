@@ -48,19 +48,33 @@ import (
 //
 // cwd is this server's working directory, which is the agent's. A new pane
 // starts there, and a reclaimed one is put back there before it is handed out.
+//
+// session is the agent session every visible slot this server opens belongs
+// to, read once, here, and never again. See agentSession.
 type slots struct {
-	b      Backend
-	shell  string
-	cwd    string
-	slotMu sync.Mutex
+	b       Backend
+	shell   string
+	cwd     string
+	session agentSession
+	slotMu  sync.Mutex
 }
 
 func newSlots(b Backend) *slots {
-	s := &slots{b: b, shell: "bash"}
+	s := &slots{b: b, shell: "bash", session: identifyAgentSession(context.Background(), b)}
 	if wd, err := os.Getwd(); err == nil {
 		s.cwd = wd
 	}
 	return s
+}
+
+// sessionIn is the session with the agent's pane as resolution read it, which
+// is the pane a new beside slot is stamped with.
+func (s *slots) sessionIn(self paneRef) agentSession {
+	sess := s.session
+	if !self.empty() {
+		sess.pane = self
+	}
+	return sess
 }
 
 // errNoWindow is returned whenever a call needs the server's own pane and there
@@ -101,21 +115,23 @@ func visibleError(err error) error {
 	return err
 }
 
-// The window scope did not go away with selfWindow; it moved onto the port.
+// Which panes are this agent's is a question about the SESSION, not the window.
 //
-// Every slot operation is still scoped to the one window this server's pane
-// lives in, and that is a deliberate limit rather than an implementation
-// shortcut: the agent's helper panes belong beside the agent, where the user can
-// see them, and a resolution that could reach into the user's other windows
-// would be able to hand back a pane the user is not looking at — which is
-// indistinguishable, from the agent's side, from a pane it created. Teardown
-// follows the same scope for the same reason.
+// Every slot decision — reuse, reclaim, close, list — is made from
+// Backend.AgentRecords: the records whose session mark is this agent
+// session's, wherever their panes are. A pane in the agent's window that some
+// other session opened is not this agent's, however its record reads, and a
+// slot of this session's that the user moved to another window still is.
+// Without that, an agent started inside a helper pane would see its parent's
+// slots as its own, and a new agent in a reused pane would inherit the slots
+// of the one before it.
 //
-// Backend.Records and Backend.Siblings take "the pane the scope is around" and
-// resolve the window themselves, so a window id is no longer a value policy
-// holds, passes or could accidentally widen. Invariant S survives as Backend
-// .Self, still the single accessor and still the only reader of TMUX_PANE —
-// see TestOnlyPolicyCodeKnowsOurOwnPane.
+// The window is still where a new beside slot goes: placement and reclaim
+// consider only this session's beside panes in the agent's window, through
+// Backend.Siblings. And the agent grid, which is about a window rather than a
+// session, reads Backend.WindowRecords. Invariant S survives as Backend.Self,
+// still the single accessor and still the only reader of TMUX_PANE — see
+// TestOnlyPolicyCodeKnowsOurOwnPane.
 
 // Slot numbering.
 //
@@ -251,19 +267,13 @@ const missingSlotText = "slot %d does not exist; open it with open-pane or by ru
 //
 // # Invariant R lives here, and only here
 //
-// The body below deliberately RETURNS this server's own pane when a stale slot
-// marker is on it, because close-pane has to refuse it by name rather than
-// report the slot empty. A reading tool must not be handed it: the pane the
+// A reading tool must never be handed this server's own pane: the pane the
 // agent is running in is its own transcript, and watch-pane or capture-pane on
 // it would feed the model its own output — the failure this design exists to
 // prevent, and the one failure that cannot be diagnosed from outside the
-// process.
-//
-// So a self record is a MISS here, and the resulting sentence is the correct
-// advice: the caller opens the slot, resolution clears the stale marker on its
-// way past (slotCandidateLocked), and a real helper pane appears. Reporting it
-// as found would have been the only other option, and there is no sentence for
-// it that leads anywhere useful.
+// process. No record of this session can be on that pane, because the session
+// never opens the pane it runs in; the check below is the backstop that keeps
+// it so.
 func (s *slots) lookupSlot(ctx context.Context, slot int, kind kindRequest) (slotHolder, bool, error) {
 	s.slotMu.Lock()
 	defer s.slotMu.Unlock()
@@ -298,9 +308,9 @@ func (s *slots) lookupSlot(ctx context.Context, slot int, kind kindRequest) (slo
 // "close slot 2" when slot 2 was never opened is a request that has already been
 // satisfied.
 //
-// Both repairs the full resolver performs happen here too — self-exclusion and
-// duplicate healing — because those fix state that is already wrong, and leaving
-// them to the create path would mean a window could only be healed by growing.
+// The repair the full resolver performs happens here too — duplicate healing —
+// because it fixes state that is already wrong, and leaving it to the create
+// path would mean a slot could only be healed by growing.
 //
 // Creating one pane in order to close it would be absurd, and reclaiming one in
 // order to close it would kill a pane nobody asked about.
@@ -308,34 +318,11 @@ func (s *slots) lookupSlotLocked(
 	ctx context.Context, slot int, kind kindRequest, self paneRef,
 ) (slotHolder, bool, error) {
 	if kind != kindIsolated && !self.empty() {
-		reg, err := s.b.Records(ctx, self)
+		reg, err := s.b.AgentRecords(ctx, s.session)
 		if err != nil {
 			return slotHolder{}, false, fmt.Errorf("could not read the pane registry for slot %d: %w", slot, err)
 		}
 
-		// The server's own pane is CONSIDERED here, and teardown is the only
-		// lookup that considers it. Every other path excludes it — reuse must
-		// never hand it back, reclaim must never take it, the "all" sweep
-		// must never touch it, list-slots must not report it — and here exclusion
-		// is wrong for a reason that does not apply to any of those.
-		//
-		// A subagent started into an outer agent's slot-1 pane inherits a valid
-		// agent-owned record on the pane it is running in. Skipping it makes
-		// close-pane({slot:1}) answer {"action":"none"}, which says "slot 1 is
-		// empty" — and what an agent does next with an empty slot is open one. The
-		// truth is the opposite: slot 1 is the pane this request arrived through,
-		// and closeHelperLocked is where that is said, in the sentence written for
-		// it. Routing the record there rather than dropping it is what keeps that
-		// guard reachable now that close-pane({paneId}) — its only other route —
-		// is gone.
-		//
-		// It is returned WITHOUT clearing the stale marker, because unslotting is
-		// a mutation and a refused teardown must not leave one behind. The next
-		// resolution clears it through slotCandidateLocked, which is where the
-		// healing belongs.
-		if rec, ok := reg[self]; ok && rec.Slot == slot {
-			return slotHolder{Record: rec}, true, nil
-		}
 		if rec, ok := s.closeCandidateLocked(ctx, slot, self, reg, false); ok {
 			return slotHolder{Record: rec}, true, nil
 		}
@@ -393,7 +380,7 @@ func (s *slots) resolveHelperLocked(
 
 	var reg map[paneRef]paneRecord
 	if !noWindow {
-		reg, err = s.b.Records(ctx, self)
+		reg, err = s.b.AgentRecords(ctx, s.session)
 		if err != nil {
 			return paneTarget{}, fmt.Errorf("could not read the pane registry for slot %d: %w", slot, err)
 		}
@@ -409,9 +396,19 @@ func (s *slots) resolveHelperLocked(
 	// may be theirs. The record is dropped instead — marks and label, with no
 	// C-c, because the process there may be the user's — and the slot is
 	// resolved as if it were empty, so the agent gets a new pane and is told so.
+	// AgentRecords returns agent-owned records only, so today this is the
+	// backstop for a reader that ever widens.
+	//
+	// A beside slot whose agent stamp is missing gets it back before it is
+	// handed out. The stamp only lets the pane into this agent's grid, and an
+	// older server sharing the multiplexer can drop it (under herdr, by pruning
+	// the layout store); ownership never depends on it.
 	if kind != kindIsolated {
 		if rec, ok := s.slotCandidateLocked(ctx, slot, self, reg, false); ok {
 			if rec.Owner != ownerAcquired {
+				if rec.Kind == paneBeside && rec.Agent.empty() {
+					_ = s.b.SetAgentPane(ctx, rec.Ref, self)
+				}
 				return s.handOut(ctx, onOpen, self, rec.Ref, slot, rec.Owner, false)
 			}
 			s.disownLocked(ctx, rec)
@@ -466,12 +463,25 @@ func (s *slots) resolveHelperLocked(
 	if noWindow {
 		return paneTarget{}, errNoWindow
 	}
+	// A visible pane is opened or reclaimed only for a session that can own
+	// it. One whose start value could not be read, or whose process has gone,
+	// would leave a pane no later call could ever claim as its own.
+	if err := s.session.canCreate(); err != nil {
+		return paneTarget{}, err
+	}
 
-	// Reclaim. A pane this server family opened and no slot points at any more
-	// is ours and otherwise unreachable, so it is used before anything new is
-	// opened. Nothing unmarked is ever a candidate: a pane without our marks is
-	// the user's, however idle it looks. See reclaimPaneLocked.
-	if pane, ok := s.reclaimPaneLocked(ctx, reg, slot, self); ok {
+	// Only this session's beside panes in the agent's window can be reclaimed
+	// or split. A window slot, or a beside slot the user moved to another
+	// window, is never an anchor: splitting it would put the new slot in a
+	// window the agent is not in.
+	here := s.besideInWindowLocked(ctx, reg, self)
+
+	// Reclaim. A pane this session opened and no slot points at any more is
+	// its own and otherwise unreachable, so it is used before anything new is
+	// opened. Nothing another session marked is ever a candidate, and nothing
+	// unmarked: a pane without this session's marks is somebody else's,
+	// however idle it looks. See reclaimPaneLocked.
+	if pane, ok := s.reclaimPaneLocked(ctx, here, slot, self); ok {
 		opened := paneTarget{Ref: pane, Slot: slot, Created: true, Owner: ownerAgent}
 		now, moved := onOpen.call(ctx, self, opened)
 		pane = now
@@ -485,26 +495,19 @@ func (s *slots) resolveHelperLocked(
 		return s.helperResult(pane, self, slot, true, ownerAgent, false)
 	}
 
-	// Create. The claim is one write of all three marks, and a failed one is
-	// not fatal while the pane still carries the agent-owned mark the backend
-	// writes when it opens it: that pane is an unslotted agent pane, and the
-	// next resolution reclaims it rather than opening another. A pane carrying
-	// no record at all is different. Nothing tells it from one the user opened —
-	// no reclaim takes it and no close reaches it — so it is closed, on a
-	// detached context for the reason createIsolatedLocked gives, and the
-	// failure is reported.
-	//
-	// The agent stamp goes on before the slot marker, so there is no moment at
-	// which the pane answers to a slot with no agent recorded. Its failure is
-	// ignored: the stamp only lets the pane into this agent's grid, and a pane
-	// without one is kept out of every grid, which is the safe direction.
-	place := s.placementForSlot(ctx, reg, slot, self)
-	pane, err := s.b.OpenBeside(ctx, place)
+	// Create. OpenBeside writes every mark but the slot before it returns —
+	// owner, session, kind and the agent stamp — so a process that dies before
+	// the claim leaves this session's unslotted pane, which reclaim and
+	// close-pane({slot:"all"}) both reach. The claim then writes the slot
+	// marker. A failed claim closes the pane, on a detached context for the
+	// reason createIsolatedLocked gives, and reports the failure: a pane that
+	// answers to no slot is not what the caller asked for.
+	place := s.placementForSlot(ctx, here, slot, self)
+	pane, err := s.b.OpenBeside(ctx, place, s.sessionIn(self))
 	if err != nil {
 		return paneTarget{}, fmt.Errorf("could not open a pane for slot %d: %w", slot, err)
 	}
-	_ = s.b.SetAgentPane(ctx, pane, self)
-	if err := s.b.Claim(ctx, pane, ownerAgent, slot); err != nil && !s.carriesRecord(ctx, self, pane) {
+	if err := s.b.Claim(ctx, pane, ownerAgent, slot); err != nil {
 		s.closeUnused(ctx, pane)
 		return paneTarget{}, fmt.Errorf("could not open a pane for slot %d: %w", slot, err)
 	}
@@ -530,8 +533,8 @@ func (s *slots) handOut(
 	return tgt, err
 }
 
-// closeUnused closes a pane this call opened and is not handing out: one that
-// carries no record, or whose shell never became ready. Kept, the second kind
+// closeUnused closes a pane this call opened and is not handing out: one whose
+// claim failed, or whose shell never became ready. Kept, the second kind
 // would hold the slot, and the next call would reuse it without waiting and
 // type into an rc that discards what it is sent.
 //
@@ -648,23 +651,18 @@ func (s *slots) helperResult(
 // slotCandidateLocked returns the pane currently holding slot, and repairs the
 // registry on the way past. The caller must hold slotMu.
 //
-// Two repairs happen here, and both are cases where the state is already wrong
-// before this call begins.
+// Two things happen here. The server's own pane is never a candidate, though
+// no record of this session's can be on it: this session never opens the pane
+// it runs in, and a record another session left there is not in this
+// session's registry at all. The skip changes nothing; it is the cheapest
+// statement of the rule.
 //
-// Self-exclusion. A server whose own pane was created by an *outer* agent's
-// split-pane call inherits a pane that carries a valid witness, owner "agent",
-// and possibly a slot marker — so the inner server can find itself in its own
-// registry and resolve "the helper" to its own session. Nested agents are not
-// exotic; that is exactly what an agent spawning a subagent into a split looks
-// like. The marker is cleared rather than merely skipped so the same pane is not
-// re-examined on every later call, and so the stale claim stops steering anyone
-// else.
-//
-// Duplicate healing. Two server processes sharing one window can both create a
-// pane for the same slot, because tmux has no compare-and-set on options (see
-// resolveHelper). The lowest-numbered — oldest — pane wins, and the losers are
-// retired. Keeping the oldest is the choice that preserves whatever long-running
-// process the caller already started.
+// Duplicate healing. Two server processes of one session — a reconnect that
+// raced the server it replaced — can both create a pane for the same slot,
+// because tmux has no compare-and-set on options (see resolveHelper). The
+// lowest-numbered — oldest — pane wins, and the losers are retired. Keeping the
+// oldest is the choice that preserves whatever long-running process the caller
+// already started.
 //
 // isolated says which registry this is, and it is a parameter rather than a fact
 // read off the record because it changes what retiring a loser MEANS — see
@@ -685,7 +683,6 @@ func (s *slots) slotCandidateLocked(
 			continue
 		}
 		if !self.empty() && rec.Ref == self {
-			_ = s.b.SetSlot(ctx, rec.Ref, 0)
 			continue
 		}
 		candidates = append(candidates, rec)
@@ -797,8 +794,9 @@ func (s *slots) closeCandidateLocked(
 	return dead[0], true
 }
 
-// reclaimPaneLocked gives a slot a pane this server family opened and nothing
-// points at any more. The caller must hold slotMu.
+// reclaimPaneLocked gives a slot a pane this session opened and nothing points
+// at any more. The caller must hold slotMu, and pass only this session's
+// beside panes in the agent's window (see besideInWindowLocked).
 //
 // # Why such panes exist
 //
@@ -812,9 +810,10 @@ func (s *slots) closeCandidateLocked(
 //
 // # What may be taken
 //
-// Only records from the witnessed registry, so a pane carrying none of our
-// marks — the user's shell, a pane restored by tmux-resurrect, a released
-// helper — is never a candidate, however idle it looks. Among ours: owner
+// Only this session's records, so a pane carrying none of its marks — the
+// user's shell, a pane restored by tmux-resurrect, a released helper, a pane
+// another session or an older server left — is never a candidate, however
+// idle it looks. Among this session's: owner
 // "agent" (an ownerAcquired record names a pane the user opened), no slot,
 // alive, not this server's own pane, the shell provably reading at a prompt
 // with nothing queued (paneIsReclaimable), and the same user as this server. A
@@ -882,17 +881,6 @@ func (s *slots) resetReclaimed(ctx context.Context, pane paneRef) error {
 // single quotes, with each embedded quote closed, escaped and reopened.
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-// carriesRecord reports whether a pane has a record of ours in the window
-// registry. A failed read counts as no record.
-func (s *slots) carriesRecord(ctx context.Context, self, pane paneRef) bool {
-	reg, err := s.b.Records(ctx, self)
-	if err != nil {
-		return false
-	}
-	_, ok := reg[pane]
-	return ok
 }
 
 // partialMarkUndoTimeout bounds a cleanup that runs on a context detached from
@@ -967,10 +955,12 @@ func sameUIDAsAgent(state *PaneState) bool {
 //	slot 3  → split self below: under the agent, in the agent's column.
 //	slot ≥4 → split the largest helper we made, along its longer side.
 //
-// Every anchor in that table is self or a pane this server created. The owner
-// check in case 2 is what makes that true rather than nearly true: a legacy
-// ownerAcquired record in slot 1 names a pane the user opened, and halving it
-// would rearrange a layout they built by hand.
+// Every anchor in that table is self or a beside pane of this session's in the
+// agent's window: reg holds only those (see besideInWindowLocked). A window
+// slot is never an anchor, and neither is a beside slot the user moved
+// elsewhere, because splitting either would put the new slot in a window the
+// agent is not in. The owner check in case 2 is the backstop for a legacy
+// ownerAcquired record, which names a pane the user opened.
 //
 // The table depends on nothing but which of our own helpers exist. That is the
 // property that keeps the agent's pane at least half its height after slots 1
@@ -1037,7 +1027,8 @@ func aliveSlotPane(reg map[paneRef]paneRecord, slot int) (paneRecord, bool) {
 	return paneRecord{}, false
 }
 
-// largestHelper returns the agent-owned pane with the most room to give up.
+// largestHelper returns the beside pane of this session's, in the agent's
+// window, with the most room to give up.
 //
 // Panes are ranked by AREA — width × height. Area rather than either dimension
 // alone is the right metric because a split halves one dimension, and the pane
@@ -1059,7 +1050,7 @@ func (s *slots) largestHelper(
 	found := false
 	for _, p := range panes {
 		rec, ok := reg[p.Ref]
-		if !ok || rec.Owner != ownerAgent || rec.Dead || p.Ref == self {
+		if !ok || rec.Owner != ownerAgent || rec.Kind != paneBeside || rec.Dead || p.Ref == self {
 			continue
 		}
 		area, bestArea := p.Width*p.Height, best.Width*best.Height
@@ -1068,6 +1059,27 @@ func (s *slots) largestHelper(
 		}
 	}
 	return best, found
+}
+
+// besideInWindowLocked narrows this session's records to the beside panes in
+// the agent's window: the only panes a new beside slot may be split from or
+// reclaimed out of. A window that cannot be listed narrows them to none, so
+// placement falls back to the agent's own pane and nothing is reclaimed. The
+// caller must hold slotMu.
+func (s *slots) besideInWindowLocked(
+	ctx context.Context, reg map[paneRef]paneRecord, self paneRef,
+) map[paneRef]paneRecord {
+	here := map[paneRef]paneRecord{}
+	panes, err := s.b.Siblings(ctx, self)
+	if err != nil {
+		return here
+	}
+	for _, p := range panes {
+		if rec, ok := reg[p.Ref]; ok && rec.Kind == paneBeside {
+			here[p.Ref] = rec
+		}
+	}
+	return here
 }
 
 // ---- Teardown ----
@@ -1105,9 +1117,8 @@ const (
 // # Why the self guard is here and not in the caller
 //
 // Every OTHER path already excludes this server's own pane — slotCandidateLocked
-// drops it from reuse, reclaimPaneLocked skips it,
-// slottedHelpersInSelfWindowLocked drops it from "all" — and the one path that
-// did not was the explicit one. close-pane({paneId}) looked the pane up, found a
+// drops it from reuse, reclaimPaneLocked skips it, sessionPanesLocked drops it
+// from "all" — and the one path that did not was the explicit one. close-pane({paneId}) looked the pane up, found a
 // valid agent-owned record, and went straight to KillPane. Putting the guard at
 // the single point every teardown funnels through is what stops the next
 // teardown path from having to remember.
@@ -1294,7 +1305,7 @@ func (s *slots) closePanesLocked(ctx context.Context, sel closeSelector, self pa
 	case sel.All:
 		var closed []closedPane
 		if !self.empty() {
-			recs, err := s.visibleSlotsLocked(ctx, self)
+			recs, err := s.sessionPanesLocked(ctx, self)
 			if err != nil {
 				return nil, err
 			}
@@ -1424,6 +1435,12 @@ func (s *slots) sweepNamespaceLocked(ctx context.Context) ([]closedPane, error) 
 func (s *slots) closeOneLocked(ctx context.Context, rec paneRecord, self paneRef) closedPane {
 	action, err := s.closeHelperLocked(ctx, rec, self)
 	entry := closedPane{Slot: rec.Slot, Action: action}
+	if rec.Slot < slotDefault {
+		// Slot 0 is not a slot, and saying so is better than inventing one.
+		entry.Slot = 0
+		entry.Detail = "a pane this session opened that never got its slot: left by a call that " +
+			"did not finish, or by two servers of this session racing for one slot"
+	}
 	if err != nil {
 		entry.Action = actionError
 		entry.Detail = err.Error()
@@ -1431,46 +1448,40 @@ func (s *slots) closeOneLocked(ctx context.Context, rec paneRecord, self paneRef
 	return entry
 }
 
-// visibleSlotsLocked returns every slotted helper in the window this server runs
-// in, ordered by slot and then by pane id. It is the visible half of
+// sessionPanesLocked returns every visible pane this session holds, slotted or
+// not, ordered by slot and then by pane id. It is the visible half of
 // close-pane({slot:"all"}); sweepNamespaceLocked is the other. The caller must
 // hold slotMu, and passes the self it read from the port inside that hold.
 //
 // Three scoping decisions live here, and none of them is arbitrary.
 //
-// It is WINDOW-scoped, because resolution is: "all" undoes what the resolver
-// did, and the resolver never reaches outside this window. An agent tearing down
-// must not be able to touch the user's other windows.
+// It is SESSION-scoped, because ownership is: "all" undoes what this agent
+// session opened, wherever those panes are now, and nothing any other session
+// opened — not a parent agent's slots, not the slots an earlier session left
+// in the same pane, not a pane an older server marked.
 //
-// It covers SLOTTED records only, which is the one scoping rule the isolated
-// sweep deliberately inverts. An unslotted agent-owned pane in the USER'S window
-// is one they can see and close by hand — most often a duplicate-race loser this
-// server unslotted rather than killed — and close-pane is the inverse of
-// resolveHelper, so it undoes exactly what resolveHelper did. On the isolated
-// socket nobody can see anything, so the sweep there takes every pane in the
-// namespace; see sweepNamespaceLocked.
+// It covers this session's UNSLOTTED panes as well as its slots. Such a pane
+// is one an open call marked and a claim never reached — a process that died
+// in between — or a duplicate-race loser. Either way it is this session's, and
+// leaving it would leave a pane nothing else will ever close.
 //
-// It EXCLUDES this server's own pane, which is not a formality. A server whose
-// pane was created by an outer agent can inherit a stale slot marker, and "close
-// everything" would then C-c the agent's own session — interrupting the very
-// conversation that asked for the teardown, from a tool whose purpose is
-// tidiness. (closeHelperLocked refuses self as well, so this exclusion is now
-// the outer of two; it stays because dropping a pane from the sweep is a better
-// answer than reporting an error entry for it every time.)
+// It EXCLUDES this server's own pane. No record of this session's can be on
+// it, and closeHelperLocked refuses it as well; dropping it here is the better
+// answer of the two.
 //
 // It deliberately does NOT filter dead panes, and closeCandidateLocked was
 // taught to match rather than the reverse: a corpse is exactly what a teardown
 // is for. The reuse path is the one that must keep skipping them.
-func (s *slots) visibleSlotsLocked(
+func (s *slots) sessionPanesLocked(
 	ctx context.Context, self paneRef,
 ) ([]paneRecord, error) {
-	reg, err := s.b.Records(ctx, self)
+	reg, err := s.b.AgentRecords(ctx, s.session)
 	if err != nil {
 		return nil, fmt.Errorf("read the pane registry: %w", err)
 	}
 	var recs []paneRecord
 	for _, rec := range reg {
-		if rec.Slot < slotDefault || rec.Ref == self {
+		if rec.Ref == self {
 			continue
 		}
 		recs = append(recs, rec)
@@ -1516,18 +1527,19 @@ func (s *slots) listSlots(ctx context.Context) ([]slotListing, error) {
 // listSlotsLocked returns one canonical entry per occupied slot, ascending. The
 // caller must hold slotMu and pass the self it read inside that hold.
 //
+// It lists this agent session's slots and no others: the same AgentRecords
+// every resolution reads, so a slot listed here is a slot the next call can
+// address, and a slot another session holds — a parent agent's, or one an
+// earlier session left in the same pane — is never listed.
+//
 // Printing the registry as it is read would let this tool disagree with the
 // resolver, which is worse than the tool not existing: two entries for one slot
-// when two servers raced for it, and an entry for a slot whose only holder is
-// this server's own pane — a record the next resolution would clear. An agent
-// that then addressed that slot would be answered about a different pane than
-// the one it had just been shown.
+// when two servers raced for it. An agent that then addressed that slot would
+// be answered about a different pane than the one it had just been shown.
 //
-// So it runs the same two repairs resolution runs, through the same functions:
-// self-exclusion clears a stale marker off our own pane, and duplicate healing
-// keeps the oldest holder and retires the rest (releasing an acquired loser
-// rather than stranding it). That makes a read mildly mutating, which is why
-// list-slots carries no readOnlyHint.
+// So it runs the repair resolution runs, through the same functions: duplicate
+// healing keeps the oldest holder and retires the rest. That makes a read
+// mildly mutating, which is why list-slots carries no readOnlyHint.
 //
 // A slot holding only a dead pane is LISTED, with isAlive:false. The corpse is
 // what the user is looking at and what close-pane exists to reap; answering
@@ -1543,7 +1555,7 @@ func (s *slots) listSlotsLocked(ctx context.Context, self paneRef) ([]slotListin
 	var listings []slotListing
 
 	if !self.empty() {
-		reg, err := s.b.Records(ctx, self)
+		reg, err := s.b.AgentRecords(ctx, s.session)
 		if err != nil {
 			return nil, fmt.Errorf("could not read the pane registry: %w", err)
 		}

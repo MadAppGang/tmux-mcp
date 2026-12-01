@@ -65,7 +65,7 @@ func slotFixture(t *testing.T) (*slots, paneRef) {
 // is a record resolution would also have believed.
 func recordFor(t *testing.T, sl *slots, self, pane paneRef) (paneRecord, bool) {
 	t.Helper()
-	reg, err := sl.b.Records(context.Background(), self)
+	reg, err := sl.b.WindowRecords(context.Background(), self)
 	if err != nil {
 		t.Fatalf("read the pane registry: %v", err)
 	}
@@ -371,11 +371,12 @@ func TestResolveHelperNeverReturnsSelf(t *testing.T) {
 		t.Error("with self excluded there was no candidate left, so the pane must be reported as created")
 	}
 
-	// The stale marker is cleared rather than merely skipped, so the same pane is
-	// not re-examined on every later call.
+	// The marker is left as it is. It is the outer agent's slot, and that agent
+	// still lists, reuses and closes it; this session does not own it, so it
+	// neither takes it nor erases it.
 	rec, found := recordFor(t, sl, self, self)
-	if found && rec.Slot != 0 {
-		t.Errorf("self still carries slot %d; the stale marker must be cleared", rec.Slot)
+	if !found || rec.Slot != slotDefault {
+		t.Errorf("self now reads as %+v (found=%v); the outer agent's slot-1 marker must be left alone", rec, found)
 	}
 }
 
@@ -421,7 +422,7 @@ func TestSlotWitnessSurvivesSessionScopedLeak(t *testing.T) {
 		t.Fatalf("fixture is not exercising the leak: %d of 3 panes see the session-scoped slot", got)
 	}
 
-	reg, err := sl.b.Records(ctx, self)
+	reg, err := sl.b.WindowRecords(ctx, self)
 	if err != nil {
 		t.Fatalf("Records: %v", err)
 	}
@@ -548,17 +549,19 @@ func (failingSetSlot) SetSlot(context.Context, paneRef, int) error {
 	return errors.New("injected: the slot write failed")
 }
 
-// TestFailedSlotWriteDoesNotStrandAPane covers the pane a create leaves behind
-// when its slot write fails.
+// TestFailedSlotWriteDoesNotStrandAPane covers the pane a create opens when
+// its slot write fails.
 //
-// The pane exists and is agent-owned, and no slot points at it. That used to be
-// a dead end: reuse matches on the slot number, so every later request opened
-// one more pane beside it. Now the next resolution reclaims it, and the window
-// heals instead of growing.
+// The pane exists and no slot points at it. Kept, it would be a dead end:
+// reuse matches on the slot number, so every later request would open one more
+// pane beside it. The create closes it and reports the failure, and the window
+// does not grow.
 //
-// The second half is reclaim's own failure: a candidate whose slot write fails
-// is skipped rather than handed back, because a pane returned without its slot
-// would be found by nothing on the next call — and its record is left as it was.
+// A pane of this session that lost its slot some other way is reclaimed by the
+// next resolution. The last part is reclaim's own failure: a candidate whose
+// slot write fails is skipped rather than handed back, because a pane returned
+// without its slot would be found by nothing on the next call, and its record
+// is left as it was.
 func TestFailedSlotWriteDoesNotStrandAPane(t *testing.T) {
 	_, self := slotFixture(t)
 	ctx := context.Background()
@@ -566,20 +569,26 @@ func TestFailedSlotWriteDoesNotStrandAPane(t *testing.T) {
 	real := newTmuxBackend(newTmuxClient())
 	sl := newSlots(&failingClaimOnce{Backend: real})
 
-	first, err := sl.resolveHelper(ctx, slotDefault, kindUnstated)
-	if err != nil {
-		t.Fatalf("first resolveHelper: %v", err)
+	if _, err := sl.resolveHelper(ctx, slotDefault, kindUnstated); err == nil {
+		t.Fatal("a create whose slot write failed reported success")
 	}
-	if rec, found := recordFor(t, sl, self, first.Ref); !found || rec.Slot != 0 || rec.Owner != ownerAgent {
-		t.Fatalf("the fixture did not leave an unslotted agent pane: found=%v rec=%+v", found, rec)
+	if got := len(panesInWindow(t, window)); got != 1 {
+		t.Fatalf("the window holds %d panes after the failed create, want only the agent's", got)
 	}
 
+	first, err := sl.resolveHelper(ctx, slotDefault, kindUnstated)
+	if err != nil || !first.Created {
+		t.Fatalf("second resolveHelper: %+v %v", first, err)
+	}
+	if err := real.SetSlot(ctx, first.Ref, 0); err != nil {
+		t.Fatalf("unslot the helper: %v", err)
+	}
 	second, err := sl.resolveHelper(ctx, slotDefault, kindUnstated)
 	if err != nil {
-		t.Fatalf("second resolveHelper: %v", err)
+		t.Fatalf("third resolveHelper: %v", err)
 	}
 	if second.Ref != first.Ref {
-		t.Errorf("the second resolution opened %s instead of reclaiming the stranded pane %s",
+		t.Errorf("the resolution opened %s instead of reclaiming this session's unslotted pane %s",
 			second.Ref.target(), first.Ref.target())
 	}
 	if got := len(panesInWindow(t, window)); got != 2 {
@@ -674,26 +683,18 @@ func TestReclaimRejectsForeignUID(t *testing.T) {
 	}
 }
 
-// TestDuplicateHealingReleasesAcquiredLoser covers what happens to the pane that
-// loses a duplicate-slot race when it is one of the USER's panes, under a legacy
-// acquired record.
+// TestAcquiredDuplicatesAreLeftAlone is two of the USER's panes, both under a
+// legacy acquired record for slot 1: the state a duplicate-slot race between
+// two older servers leaves behind.
 //
-// Two server processes in one window can each mark a pane as slot 1, because
-// tmux has no compare-and-set on options; the oldest wins and the others are
-// healed. Unslotting a user's pane is not enough: it would keep our owner mark
-// and our label, an ordinary shell the agent mysteriously claims and never
-// uses. The loser must be handed back properly instead: every marker gone, the
-// label gone, the pane itself alive.
-//
-// The healing runs on every lookup of the slot, so it is exercised through
-// lookupSlot, which reports the winner without acting on it.
-func TestDuplicateHealingReleasesAcquiredLoser(t *testing.T) {
+// An acquired record says nothing about which agent session wrote it, so it
+// belongs to no session. No lookup finds it, no healing touches it, and both
+// panes keep their marks and their label until the user closes them. Healing
+// one of them would be acting on a pane this session never owned.
+func TestAcquiredDuplicatesAreLeftAlone(t *testing.T) {
 	sl, self := slotFixture(t)
 	ctx := context.Background()
 
-	// Two of the user's own panes, both claimed as slot 1 — the state the race
-	// leaves behind, written directly because the second server is not part of
-	// this test.
 	first := newPaneRef(tmuxExec(t, "split-window", "-d", "-t", self.target(), "-P", "-F", "#{pane_id}"))
 	second := newPaneRef(tmuxExec(t, "split-window", "-d", "-t", self.target(), "-P", "-F", "#{pane_id}"))
 	waitForClientPaneIdle(t, sl.b, first)
@@ -707,27 +708,20 @@ func TestDuplicateHealingReleasesAcquiredLoser(t *testing.T) {
 		}
 	}
 
-	holder, found, err := sl.lookupSlot(ctx, slotDefault, kindUnstated)
-	if err != nil || !found {
-		t.Fatalf("lookupSlot: found=%v err=%v", found, err)
+	if holder, found, err := sl.lookupSlot(ctx, slotDefault, kindUnstated); err != nil || found {
+		t.Fatalf("lookupSlot found %+v (found=%v, err=%v); an acquired record is no session's", holder, found, err)
 	}
-	if holder.Record.Ref != first {
-		t.Fatalf("healing kept %s, want the oldest pane %s", holder.Record.Ref.target(), first.target())
-	}
-
-	// The loser is the user's pane again: alive, unmarked, unlabelled.
-	if !paneExists(t, second.target()) {
-		t.Fatal("healing destroyed the losing pane; an adopted pane may only be released")
-	}
-	for _, opt := range []string{paneOptSlot, paneOptOwner, paneOptWitness} {
-		if got := tmuxExec(t, "display-message", "-t", second.target(), "-p", "#{"+opt+"}"); got != "" {
-			t.Errorf("%s is still %q on the released loser %s; the pane is the user's again and "+
-				"must carry nothing of ours", opt, got, second.target())
+	for _, pane := range []paneRef{first, second} {
+		if !paneExists(t, pane.target()) {
+			t.Fatalf("%s is gone; a pane no session owns is never closed", pane.target())
 		}
-	}
-	if title := tmuxExec(t, "display-message", "-t", second.target(), "-p", "#{pane_title}"); title == "agent" {
-		t.Errorf("the released loser is still titled %q; to the user that is a pane the agent "+
-			"claims and will not use", title)
+		for opt, want := range map[string]string{
+			paneOptWitness: pane.target(), paneOptOwner: ownerAcquired, paneOptSlot: "1",
+		} {
+			if got := tmuxExec(t, "display-message", "-t", pane.target(), "-p", "#{"+opt+"}"); got != want {
+				t.Errorf("%s on %s is %q, want %q left as it was", opt, pane.target(), got, want)
+			}
+		}
 	}
 }
 
@@ -950,6 +944,8 @@ func TestOnlyPolicyCodeKnowsOurOwnPane(t *testing.T) {
 		"closePanes":          "teardown, which must not close the pane the request arrived through",
 		"listSlots":           "the registry read is scoped to the window this server's pane is in",
 		"detectionEnv":        "startup detection, which reads the claim in order to verify it and addresses no pane",
+		"identifyAgentSession": "the agent session read once at startup; its pane is the stamp a beside slot " +
+			"carries, never a pane anything is typed into",
 	}
 
 	permittedExecImporters := map[string]string{
@@ -1283,7 +1279,7 @@ func TestConcurrentSlotResolutionNeitherDuplicatesNorHangs(t *testing.T) {
 		}
 	}
 
-	reg, err := sl.b.Records(ctx, self)
+	reg, err := sl.b.WindowRecords(ctx, self)
 	if err != nil {
 		t.Fatalf("read the registry back: %v", err)
 	}

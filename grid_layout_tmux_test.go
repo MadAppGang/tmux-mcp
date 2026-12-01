@@ -245,7 +245,9 @@ func TestGridTmuxDefaultPlacement(t *testing.T) {
 
 func TestGridTmuxRestartAndWindowScope(t *testing.T) {
 	c, self := agentPaneFixtureNamed(t, "enabled")
-	other, otherSelf := agentPaneFixtureNamed(t, "default")
+	// The other window's agent is another session, with a server of its own.
+	_, otherSelf := agentPaneFixtureNamed(t, "default")
+	other := startMCPClientUnder(t, []string{"TMUX_PANE=" + otherSelf})
 	gridOutcome(t, gridOpen(t, c, map[string]any{"slot": 1, "layout": "agent-grid"}), "agent-grid", true, "")
 	c.close()
 	restarted := newMCPClientInPane(t, self)
