@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -812,4 +813,96 @@ func (s *slots) lookupOnly(ctx context.Context, slot int, kind kindRequest) (pan
 		Isolated: holder.Isolated,
 		Window:   !holder.Isolated && holder.Record.Kind == paneWindow,
 	}, nil
+}
+
+// maxWaitSeconds is the longest one call may wait, in seconds. It sits below
+// the idle limit MCP clients put on a call (1800 s), so a long wait comes back
+// as a result rather than as a dropped call. It is a variable only so tests
+// can lower it.
+var maxWaitSeconds = 1500
+
+// waitClampText is the note execute-command and run-in-repl add when they cut
+// a wait down to maxWaitSeconds.
+const waitClampText = "%s was clamped to %d seconds, the longest one call can wait"
+
+// waitDescription is the sentence every wait argument's description ends with.
+func waitDescription() string {
+	return fmt.Sprintf("at most %d seconds; a longer value is clamped and the result says so", maxWaitSeconds)
+}
+
+// parseWait reads a wait argument in seconds. An absent argument is def. A
+// value above maxWaitSeconds is cut down to it, and clamped says so; def is
+// cut down too, but silently, because nobody asked for it. A value that is not
+// a number, or is below one second, is refused.
+func parseWait(req mcp.CallToolRequest, name string, def int) (effective int, clamped bool, err error) {
+	requested, present, err := waitArg(req, name)
+	if err != nil {
+		return 0, false, err
+	}
+	if !present {
+		return min(def, maxWaitSeconds), false, nil
+	}
+	if requested > maxWaitSeconds {
+		return maxWaitSeconds, true, nil
+	}
+	return requested, false, nil
+}
+
+// waitArg reads a wait argument as whole seconds, and whether it was given.
+func waitArg(req mcp.CallToolRequest, name string) (int, bool, error) {
+	raw, ok := req.GetArguments()[name]
+	if !ok || raw == nil {
+		return 0, false, nil
+	}
+	var secs float64
+	switch v := raw.(type) {
+	case float64:
+		secs = v
+	case int:
+		secs = float64(v)
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return 0, false, fmt.Errorf("%s must be a number of seconds, got %q", name, v)
+		}
+		secs = f
+	default:
+		return 0, false, fmt.Errorf("%s must be a number of seconds, got %v", name, raw)
+	}
+	if secs < 1 {
+		return 0, false, fmt.Errorf("%s must be at least 1 second, got %v", name, raw)
+	}
+	if secs > float64(math.MaxInt32) {
+		secs = float64(math.MaxInt32)
+	}
+	return int(secs), true, nil
+}
+
+// parseWatchWait is parseWait for the two watching tools, with what the
+// result and the progress notifications need besides the number.
+func parseWatchWait(req mcp.CallToolRequest, name string, def int) (watchWait, error) {
+	effective, clamped, err := parseWait(req, name, def)
+	if err != nil {
+		return watchWait{}, err
+	}
+	requested, _, _ := waitArg(req, name)
+	return watchWait{Seconds: effective, Clamped: clamped, Requested: requested, Token: progressToken(req)}, nil
+}
+
+// progressToken is the token a request asked progress notifications under, or
+// nil when it asked for none.
+func progressToken(req mcp.CallToolRequest) mcp.ProgressToken {
+	if req.Params.Meta == nil {
+		return nil
+	}
+	return req.Params.Meta.ProgressToken
+}
+
+// withClampNote adds the clamp note to a successful result when the wait named
+// name was clamped.
+func withClampNote(res *mcp.CallToolResult, err error, name string, clamped bool) (*mcp.CallToolResult, error) {
+	if err == nil && res != nil && !res.IsError && clamped {
+		res.Content = append(res.Content, mcp.NewTextContent(fmt.Sprintf(waitClampText, name, maxWaitSeconds)))
+	}
+	return res, err
 }

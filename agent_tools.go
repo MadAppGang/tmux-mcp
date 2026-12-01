@@ -192,7 +192,7 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 			mcp.Description("Regex matching the REPL prompt (e.g. \">>> \", \"\\\\$ \", \"postgres=#\")"),
 		),
 		mcp.WithNumber("timeout",
-			mcp.Description("Seconds to wait for prompt to reappear (default 10)"),
+			mcp.Description("Seconds to wait for prompt to reappear (default 10; "+waitDescription()+")"),
 		),
 		slotProperty(),
 		isolatedProperty(),
@@ -209,7 +209,10 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		timeoutSecs := req.GetInt("timeout", 10)
+		timeoutSecs, clamped, err := parseWait(req, "timeout", 10)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 
 		promptRe, err := regexp.Compile(promptStr)
 		if err != nil {
@@ -224,7 +227,7 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 		res := slotResolution{Slot: tgt.Slot, Created: creating(tgt.Created)}
 
 		// Capture baseline content before sending input.
-		baseline, _ := sl.b.Capture(ctx, pane, 0, false)
+		baseline, _ := pollCapture(ctx, sl.b, pane)
 
 		// Record the initial foreground command BEFORE sending input
 		// so we can detect REPL exit (foreground command change).
@@ -241,6 +244,13 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 				fmt.Errorf("slot %d: %w", tgt.Slot, err)), nil
 		}
 
+		// Every return after this point carries the clamp note when the
+		// timeout was cut down.
+		answer := func(r replResult) (*mcp.CallToolResult, error) {
+			out, err := jsonResult(r)
+			return withClampNote(out, err, "timeout", clamped)
+		}
+
 		deadline := time.Now().Add(time.Duration(timeoutSecs) * time.Second)
 		ticker := time.NewTicker(200 * time.Millisecond)
 		defer ticker.Stop()
@@ -251,12 +261,21 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 			case <-ctx.Done():
 				return mcp.NewToolResultError("context cancelled waiting for REPL prompt"), nil
 			case tick := <-ticker.C:
-				output, err := sl.b.Capture(ctx, pane, 0, false)
+				// The deadline comes first, before any capture: a capture
+				// that keeps failing continues the loop, and must not keep
+				// it running past the deadline.
+				if tick.After(deadline) {
+					return answer(replResult{
+						slotResolution: res,
+						Output:         fmt.Sprintf("[timeout after %ds]\n%s", timeoutSecs, lastNewContent),
+					})
+				}
+				output, err := pollCapture(ctx, sl.b, pane)
 				if err != nil {
 					// Pane may have been destroyed — check if process exited.
 					paneState, _ := sl.b.Foreground(ctx, pane)
 					if paneState != nil && !paneState.IsAlive {
-						return jsonResult(replResult{
+						return answer(replResult{
 							slotResolution: res,
 							Output:         lastNewContent,
 							Exited:         true,
@@ -273,7 +292,7 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 					if promptRe.MatchString(contentLines[i]) {
 						// Found the prompt at line i. Return everything before it.
 						result := strings.TrimSpace(strings.Join(contentLines[:i], "\n"))
-						return jsonResult(replResult{
+						return answer(replResult{
 							slotResolution: res,
 							Output:         result,
 						})
@@ -284,20 +303,12 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 				paneState, _ := sl.b.Foreground(ctx, pane)
 				if paneState != nil {
 					if !paneState.IsAlive || (initialCmd != "" && paneState.ForegroundCmd != initialCmd) {
-						return jsonResult(replResult{
+						return answer(replResult{
 							slotResolution: res,
 							Output:         strings.TrimSpace(newContent),
 							Exited:         true,
 						})
 					}
-				}
-
-				if tick.After(deadline) {
-					// Return whatever we have with a timeout note.
-					return jsonResult(replResult{
-						slotResolution: res,
-						Output:         fmt.Sprintf("[timeout after %ds]\n%s", timeoutSecs, newContent),
-					})
 				}
 			}
 		}
@@ -323,7 +334,8 @@ func registerExecuteCommand(s *server.MCPServer, sl *slots) {
 		),
 		mcp.WithNumber("timeoutSeconds",
 			mcp.Description("Maximum seconds to wait for the command to complete before returning "+
-				"with timedOut:true and partial output (default: no timeout)"),
+				fmt.Sprintf("with timedOut:true and partial output (default %d; ", maxWaitSeconds)+
+				waitDescription()+")"),
 		),
 		slotProperty(),
 		isolatedProperty(),
@@ -332,6 +344,10 @@ func registerExecuteCommand(s *server.MCPServer, sl *slots) {
 		// command first: resolution can create a pane, and a call that will be
 		// rejected for a missing argument must not leave a split behind.
 		command, err := req.RequireString("command")
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		timeoutSecs, clamped, err := parseWait(req, "timeoutSeconds", maxWaitSeconds)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -344,18 +360,15 @@ func registerExecuteCommand(s *server.MCPServer, sl *slots) {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 
-		// Apply per-call timeout if provided. It is applied after resolution so
-		// that it bounds the command, as it always has, rather than the pane
-		// creation that may precede it.
-		timeoutSecs := req.GetInt("timeoutSeconds", 0)
-		if timeoutSecs > 0 {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, time.Duration(timeoutSecs)*time.Second)
-			defer cancel()
-		}
+		// The timeout is applied after resolution so that it bounds the
+		// command, as it always has, rather than the pane creation that may
+		// precede it.
+		ctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSecs)*time.Second)
+		defer cancel()
 
 		if ephemeral {
-			return runOneShot(ctx, sl, command)
+			res, err := runOneShot(ctx, sl, command)
+			return withClampNote(res, err, "timeoutSeconds", clamped)
 		}
 
 		sl.retitleForCommand(ctx, tgt, command)
@@ -364,12 +377,13 @@ func registerExecuteCommand(s *server.MCPServer, sl *slots) {
 			return mcp.NewToolResultErrorFromErr("failed to execute command",
 				fmt.Errorf("slot %d: %w", tgt.Slot, err)), nil
 		}
-		return execToolResult(execResult{
+		res, err := execToolResult(execResult{
 			slotResolution: slotResolution{Slot: tgt.Slot, Created: creating(tgt.Created)},
 			Output:         outcome.Output,
 			ExitCode:       outcome.ExitCode,
 			TimedOut:       outcome.TimedOut,
 		}, outcome)
+		return withClampNote(res, err, "timeoutSeconds", clamped)
 	})
 }
 
@@ -496,7 +510,7 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 			mcp.Description("Additional comma-separated trigger names beyond the readiness pattern. Options: exit, shell, user_input, error, bell, idle:N, pattern:REGEX. Default: \"exit,error\""),
 		),
 		mcp.WithNumber("timeout",
-			mcp.Description("Max seconds to watch before giving up (default 60)"),
+			mcp.Description("Max seconds to watch before giving up (default 60; "+waitDescription()+")"),
 		),
 		slotProperty(),
 		isolatedProperty(),
@@ -510,7 +524,10 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 
 		modeName := req.GetString("mode", "quick")
 		triggerSpec := req.GetString("triggers", "exit,error")
-		timeoutSecs := req.GetInt("timeout", 60)
+		wait, err := parseWatchWait(req, "timeout", 60)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 
 		var re *regexp.Regexp
 		if patternStr != "" {
@@ -572,7 +589,7 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 		// rather than being assigned to the result afterwards — see
 		// monitorPaneFrom, where Emit fires before this function returns.
 		result, err := monitorPaneFrom(ctx, s, sl.b, tgt, creating(tgt.Created), &baseline, echoes,
-			sl.watchRun(tgt), mode, triggers, timeoutSecs, emitter)
+			sl.watchRun(tgt), mode, triggers, wait, emitter)
 		if err != nil {
 			return nil, err
 		}
@@ -947,7 +964,7 @@ func registerWatchPane(s *server.MCPServer, sl *slots, emitter *ChannelEmitter) 
 			mcp.Description("Comma-separated trigger names. Options: exit, shell, user_input, error, bell, idle:N (N seconds), pattern:REGEX. Default: \"exit,user_input,error\""),
 		),
 		mcp.WithNumber("timeout",
-			mcp.Description("Max seconds to watch before giving up (default 60)"),
+			mcp.Description("Max seconds to watch before giving up (default 60; "+waitDescription()+")"),
 		),
 		slotProperty(),
 		// No readOnlyHint: see capture-pane.
@@ -959,7 +976,10 @@ func registerWatchPane(s *server.MCPServer, sl *slots, emitter *ChannelEmitter) 
 
 		modeName := req.GetString("mode", "medium")
 		triggerSpec := req.GetString("triggers", "")
-		timeoutSecs := req.GetInt("timeout", 60)
+		wait, err := parseWatchWait(req, "timeout", 60)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 
 		mode := resolveMode(modeName)
 		triggers := parseTriggers(triggerSpec, sl.b)
@@ -967,7 +987,7 @@ func registerWatchPane(s *server.MCPServer, sl *slots, emitter *ChannelEmitter) 
 		// created is nil: this is a READING tool, and a field that is
 		// structurally always false would teach the model that a read might
 		// create. The key is absent from the response entirely.
-		result, err := monitorPane(ctx, s, sl.b, tgt, mode, triggers, timeoutSecs, emitter, sl.watchRun(tgt))
+		result, err := monitorPane(ctx, s, sl.b, tgt, mode, triggers, wait, emitter, sl.watchRun(tgt))
 		if err != nil {
 			return nil, err
 		}

@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/acarl005/stripansi"
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
 
@@ -289,6 +290,12 @@ type WatchResult struct {
 	ExitStatus string `json:"exitStatus"`
 	ExitCode   *int   `json:"exitCode"`
 
+	// Timeout is the number of seconds this watch was allowed, and
+	// TimeoutClamped says the caller asked for more than one call may wait.
+	// Both are always present.
+	Timeout        int  `json:"timeout"`
+	TimeoutClamped bool `json:"timeoutClamped"`
+
 	PaneState *PaneState `json:"paneState,omitempty"` // final process state
 }
 
@@ -365,6 +372,36 @@ func isCommandEcho(line, cmd string) bool {
 	return strings.ContainsRune(promptSigils, last)
 }
 
+// watchWait is how long a watch may run, what was asked for, and the token
+// progress notifications go out under.
+type watchWait struct {
+	Seconds   int               // the wait in force
+	Clamped   bool              // Requested was above maxWaitSeconds
+	Requested int               // what the caller asked for; 0 when it asked for nothing
+	Token     mcp.ProgressToken // nil: the caller asked for no progress notifications
+}
+
+// timedOutDetail is the detail of a timeout event.
+func (w watchWait) timedOutDetail() string {
+	if w.Clamped {
+		return fmt.Sprintf("Timed out after %ds (the longest one call can wait; %d was asked for). "+
+			"Watch the slot again to keep waiting.", w.Seconds, w.Requested)
+	}
+	return fmt.Sprintf("Timed out after %ds", w.Seconds)
+}
+
+// captureHook, when set, answers every capture a polling loop makes, in place
+// of the backend. It is a test seam, nil in production.
+var captureHook func(ctx context.Context, p paneRef) (string, error)
+
+// pollCapture is the visible screen as a polling loop reads it.
+func pollCapture(ctx context.Context, b Backend, p paneRef) (string, error) {
+	if captureHook != nil {
+		return captureHook(ctx, p)
+	}
+	return b.Capture(ctx, p, 0, false)
+}
+
 // monitorPane runs the smart trigger-based monitoring loop, taking its own
 // baseline from the pane's current contents. This is the watch-pane entry point:
 // no command is being sent, so there is nothing to exclude from the output. run
@@ -377,18 +414,21 @@ func monitorPane(
 	tgt paneTarget,
 	mode NotificationMode,
 	triggers []Trigger,
-	timeoutSecs int,
+	wait watchWait,
 	emitter *ChannelEmitter,
 	run *runWatch,
 ) (*WatchResult, error) {
 	// created is nil: this is watch-pane's entry point, and watch-pane reads.
-	return monitorPaneFrom(ctx, s, b, tgt, nil, nil, nil, run, mode, triggers, timeoutSecs, emitter)
+	return monitorPaneFrom(ctx, s, b, tgt, nil, nil, nil, run, mode, triggers, wait, emitter)
 }
 
 // monitorPaneFrom polls at mode.PollInterval, checks all triggers each tick,
 // accumulates new output, and sends progress notifications based on the mode's
-// thresholds. It returns when a trigger fires, the timeout expires, or the
-// context is cancelled.
+// thresholds, when the caller asked for them. It returns when a trigger fires,
+// the timeout expires, or the context is cancelled.
+//
+// The deadline is the first thing each tick checks, before any capture, so a
+// capture that keeps failing cannot keep the watch alive past it.
 //
 // baseline, when non-nil, is pane content the caller captured *before* it sent
 // its command. Capturing it here instead would be a race: by the time we run,
@@ -425,12 +465,12 @@ func monitorPaneFrom(
 	run *runWatch,
 	mode NotificationMode,
 	triggers []Trigger,
-	timeoutSecs int,
+	wait watchWait,
 	emitter *ChannelEmitter,
 ) (*WatchResult, error) {
 	pane := tgt.Ref
 	start := time.Now()
-	timeout := time.Duration(timeoutSecs) * time.Second
+	timeout := time.Duration(wait.Seconds) * time.Second
 
 	// Only surface content newer than the baseline. Prefer the caller's, which
 	// predates their command; fall back to capturing one now.
@@ -438,7 +478,7 @@ func monitorPaneFrom(
 	if baseline != nil {
 		base = *baseline
 	} else {
-		base, _ = b.Capture(ctx, pane, 0, false)
+		base, _ = pollCapture(ctx, b, pane)
 	}
 
 	// Fetch initial process state to record the starting command.
@@ -471,15 +511,17 @@ func monitorPaneFrom(
 			detail += replacedDetail
 		}
 		result := &WatchResult{
-			Slot:       tgt.Slot,
-			Created:    created,
-			Event:      event,
-			Detail:     detail,
-			Elapsed:    time.Since(start).Seconds(),
-			Output:     ms.AllOutput.String(),
-			ExitStatus: status,
-			ExitCode:   code,
-			PaneState:  paneState,
+			Slot:           tgt.Slot,
+			Created:        created,
+			Event:          event,
+			Detail:         detail,
+			Elapsed:        time.Since(start).Seconds(),
+			Output:         ms.AllOutput.String(),
+			ExitStatus:     status,
+			ExitCode:       code,
+			Timeout:        wait.Seconds,
+			TimeoutClamped: wait.Clamped,
+			PaneState:      paneState,
 		}
 		emitter.Emit(ctx, result)
 		return result
@@ -495,9 +537,13 @@ func monitorPaneFrom(
 
 		case <-ticker.C:
 			elapsed := time.Since(start)
+			if elapsed >= timeout {
+				paneState, _ := b.Foreground(ctx, pane)
+				return finish("timeout", wait.timedOutDetail(), paneState), nil
+			}
 
 			// Capture current pane content.
-			current, err := b.Capture(ctx, pane, 0, false)
+			current, err := pollCapture(ctx, b, pane)
 			if err != nil {
 				// CapturePane fails when the pane has been destroyed (e.g.
 				// after shell exit). Still fetch pane state so the "exit"
@@ -509,9 +555,6 @@ func monitorPaneFrom(
 					if fired {
 						return finish(trig.Name, detail, paneState), nil
 					}
-				}
-				if elapsed >= time.Duration(timeoutSecs)*time.Second {
-					return finish("timeout", fmt.Sprintf("Timed out after %ds", timeoutSecs), paneState), nil
 				}
 				continue
 			}
@@ -592,22 +635,23 @@ func monitorPaneFrom(
 			}
 
 			if shouldNotify {
+				// Progress goes out only under the token the request asked for
+				// it with: a notification without one belongs to no request.
+				//
 				// The message names the SLOT. It used to name the pane id, which
 				// is one of the four paths an id escaped through that no response
 				// type covers — a progress notification is not a response, and
 				// nothing that scanned response structs could ever have seen it.
-				_ = s.SendNotificationToClient(ctx, "notifications/progress", map[string]any{
-					"progress": int(elapsed.Seconds()),
-					"total":    timeoutSecs,
-					"message":  fmt.Sprintf("[slot %d +%ds] %d new lines", tgt.Slot, int(elapsed.Seconds()), ms.NewLineCount),
-				})
+				if wait.Token != nil {
+					_ = s.SendNotificationToClient(ctx, "notifications/progress", map[string]any{
+						"progressToken": wait.Token,
+						"progress":      int(elapsed.Seconds()),
+						"total":         wait.Seconds,
+						"message":       fmt.Sprintf("[slot %d +%ds] %d new lines", tgt.Slot, int(elapsed.Seconds()), ms.NewLineCount),
+					})
+				}
 				ms.LastProgressTime = time.Now()
 				ms.NewLineCount = 0
-			}
-
-			// Check overall timeout.
-			if elapsed >= timeout {
-				return finish("timeout", fmt.Sprintf("Timed out after %ds", timeoutSecs), paneState), nil
 			}
 		}
 	}

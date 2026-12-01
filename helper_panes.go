@@ -2406,6 +2406,11 @@ func (s *slots) execInPane(ctx context.Context, pane paneRef, command string) (*
 	startBy := time.Now().Add(execStartTimeout)
 	var promptSince time.Time
 	for {
+		// The deadline comes first, so nothing below can hold the call past
+		// it.
+		if ctx.Err() != nil {
+			return timedOutOutcome(outFile), nil
+		}
 		switch code, state := readExitFile(exitFile); state {
 		case exitWritten:
 			out, err := os.ReadFile(outFile)
@@ -2440,13 +2445,19 @@ func (s *slots) execInPane(ctx context.Context, pane paneRef, command string) (*
 			return nil, errNotStarted
 		}
 		if !sleepCtx(ctx, execPollInterval) {
-			partial := ""
-			if data, err := os.ReadFile(outFile); err == nil {
-				partial = strings.TrimRight(string(data), "\n")
-			}
-			return &execOutcome{Output: partial, ExitCode: -1, TimedOut: true}, nil
+			return timedOutOutcome(outFile), nil
 		}
 	}
+}
+
+// timedOutOutcome is the result for a command still running at the deadline:
+// whatever output it has written so far, exit code -1, and timedOut.
+func timedOutOutcome(outFile string) *execOutcome {
+	partial := ""
+	if data, err := os.ReadFile(outFile); err == nil {
+		partial = strings.TrimRight(string(data), "\n")
+	}
+	return &execOutcome{Output: partial, ExitCode: -1, TimedOut: true}
 }
 
 // unreadableOutcome is the result for a command that finished without a status
