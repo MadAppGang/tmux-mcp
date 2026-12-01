@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"os/exec"
 	"strings"
 	"testing"
@@ -450,11 +452,12 @@ func TestScenario_DevServerWorkflow(t *testing.T) {
 
 	serverPane := openSlot(t, c, self, 1)
 	openSlot(t, c, self, 2)
+	port := freePort(t)
 
 	// Start python HTTP server via start-and-watch.
 	var serverResult map[string]any
 	c.callToolJSON(t, "start-and-watch", map[string]any{
-		"command": "python3 -m http.server 8765",
+		"command": fmt.Sprintf("python3 -m http.server %d", port),
 		"pattern": "Serving HTTP",
 		"timeout": 20,
 	}, &serverResult)
@@ -467,7 +470,7 @@ func TestScenario_DevServerWorkflow(t *testing.T) {
 	var curlResult map[string]any
 	c.callToolJSON(t, "execute-command", map[string]any{
 		"slot":    2,
-		"command": "curl -s http://localhost:8765",
+		"command": fmt.Sprintf("curl -s http://localhost:%d", port),
 	}, &curlResult)
 
 	output, _ := curlResult["output"].(string)
@@ -479,6 +482,22 @@ func TestScenario_DevServerWorkflow(t *testing.T) {
 
 	// Kill server.
 	exec.Command("tmux", "send-keys", "-t", serverPane, "C-c", "").Run() //nolint:errcheck
+}
+
+// freePort returns a TCP port that nothing listened on a moment ago: the kernel
+// picks it for a listener on port 0, which is closed before the port is handed
+// out. A fixed port fails on any machine where another process holds it.
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pick a free port: %v", err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	if err := l.Close(); err != nil {
+		t.Fatalf("release the picked port: %v", err)
+	}
+	return port
 }
 
 // TestScenario_REPLSession simulates an agent opening a shell REPL and
