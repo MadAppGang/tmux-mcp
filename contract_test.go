@@ -612,7 +612,7 @@ func TestChannelEventNamesTheSlot(t *testing.T) {
 		t.Run("slot "+strconv.Itoa(slot), func(t *testing.T) {
 			c, self := agentPaneFixture(t, "--channel")
 			pane := openSlot(t, c, self, slot)
-			tmuxExec(t, "set-option", "-t", pane, "remain-on-exit", "on")
+			tmuxExec(t, "set-option", "-p", "-t", pane, "remain-on-exit", "on")
 			drainNotifications(c)
 
 			var result map[string]any
@@ -886,7 +886,7 @@ func TestNoIdReachesAnyContentBlock(t *testing.T) {
 	// A dead pane, which is a pane tmux still knows about and no process is
 	// behind — the state pane-state reports through a different branch.
 	dead := openSlot(t, c, self, 2)
-	tmuxExec(t, "set-option", "-t", dead, "remain-on-exit", "on")
+	tmuxExec(t, "set-option", "-p", "-t", dead, "remain-on-exit", "on")
 	tmuxExec(t, "send-keys", "-t", dead, "exit", "Enter")
 	waitForPaneDead(t, dead)
 	scan("pane-state (dead pane)", c.callToolRaw(t, "pane-state", map[string]any{"slot": 2}))

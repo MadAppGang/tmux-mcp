@@ -559,7 +559,7 @@ func TestGridTmuxDeadAndGone(t *testing.T) {
 	gridAssertTmuxGrid(t, self, []int{1, 3, 4})
 
 	dead := slotPaneID(t, self, 1)
-	tmuxExec(t, "set-option", "-t", dead, "remain-on-exit", "on")
+	tmuxExec(t, "set-option", "-p", "-t", dead, "remain-on-exit", "on")
 	tmuxExec(t, "send-keys", "-t", dead, "exit", "Enter")
 	waitForPaneDead(t, dead)
 	gridOutcome(t, gridOpen(t, c, map[string]any{"slot": 5}), "agent-grid", true, "")

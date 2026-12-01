@@ -1357,10 +1357,24 @@ func (t *tmuxClient) GetPaneState(ctx context.Context, paneID string) (*PaneStat
 	deadFlag := strings.TrimSpace(parts[2])
 	deadStatusStr := strings.TrimSpace(parts[3])
 
-	// If the pane PID is empty the pane does not exist. This is a SENTINEL and
-	// not a sentence, because the adapter cannot write the sentence: the caller
-	// is the only party that knows the slot number the user should be told
-	// about, and "pane %3 does not exist" is an id in the model's context.
+	// A dead pane is checked before the pid. tmux 3.8 renders #{pane_pid}
+	// empty on a dead pane (remain-on-exit), so testing the pid first would
+	// make a dead pane read as gone and hide its exit. A dead pane with no pid
+	// is dead, not gone. No OS-level inspection is done for a dead pane.
+	if deadFlag == "1" {
+		pid, _ := strconv.Atoi(pidStr)
+		exitCode, _ := strconv.Atoi(deadStatusStr)
+		return &PaneState{
+			PanePID:  pid,
+			IsAlive:  false,
+			ExitCode: exitCode,
+		}, nil
+	}
+
+	// A live pane with no pid does not exist. This is a SENTINEL and not a
+	// sentence, because the adapter cannot write the sentence: the caller is
+	// the only party that knows the slot number the user should be told about,
+	// and "pane %3 does not exist" is an id in the model's context.
 	if pidStr == "" {
 		return nil, errPaneGone
 	}
@@ -1368,16 +1382,6 @@ func (t *tmuxClient) GetPaneState(ctx context.Context, paneID string) (*PaneStat
 	pid, err := strconv.Atoi(pidStr)
 	if err != nil {
 		return nil, fmt.Errorf("parse pane pid %q: %w", pidStr, err)
-	}
-
-	// If the pane is dead, return immediately without OS-level process inspection.
-	if deadFlag == "1" {
-		exitCode, _ := strconv.Atoi(deadStatusStr)
-		return &PaneState{
-			PanePID:  pid,
-			IsAlive:  false,
-			ExitCode: exitCode,
-		}, nil
 	}
 
 	state := &PaneState{PanePID: pid}

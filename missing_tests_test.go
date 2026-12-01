@@ -150,7 +150,7 @@ func TestRunInReplExitDetection(t *testing.T) {
 	// Enable remain-on-exit so the pane stays alive (marked dead) after python3
 	// exits. Without this, tmux destroys the pane immediately on Linux and
 	// run-in-repl cannot observe the exit state.
-	tmuxExec(t, "set-option", "-t", pane, "remain-on-exit", "on")
+	tmuxExec(t, "set-option", "-p", "-t", pane, "remain-on-exit", "on")
 
 	// Start python3 REPL.
 	c.callToolJSON(t, "send-keys", map[string]any{
@@ -205,7 +205,7 @@ func TestChannelNotificationContentValidation(t *testing.T) {
 	pane := openSlot(t, c, self, 1)
 
 	// Enable remain-on-exit so tmux keeps the pane alive after the shell exits.
-	tmuxExec(t, "set-option", "-t", pane, "remain-on-exit", "on")
+	tmuxExec(t, "set-option", "-p", "-t", pane, "remain-on-exit", "on")
 
 	drainNotifications(c)
 

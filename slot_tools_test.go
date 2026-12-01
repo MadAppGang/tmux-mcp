@@ -886,7 +886,7 @@ func TestClosePaneReapsDeadPane(t *testing.T) {
 			// remain-on-exit is what makes a corpse instead of a removal; without
 			// it tmux takes the pane away the instant the shell exits and there is
 			// nothing left to disagree about.
-			tmuxExec(t, "set-option", "-t", pane, "remain-on-exit", "on")
+			tmuxExec(t, "set-option", "-p", "-t", pane, "remain-on-exit", "on")
 			tmuxExec(t, "send-keys", "-t", pane, "exit", "Enter")
 			waitForPaneDead(t, pane)
 

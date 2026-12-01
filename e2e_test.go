@@ -730,7 +730,7 @@ func TestPaneStateProcessExit(t *testing.T) {
 	// Enable remain-on-exit so tmux keeps the pane alive (marked dead) after
 	// the shell exits. Without this, tmux destroys the pane immediately and
 	// there is no dead pane to read.
-	tmuxExec(t, "set-option", "-t", pane, "remain-on-exit", "on")
+	tmuxExec(t, "set-option", "-p", "-t", pane, "remain-on-exit", "on")
 
 	// Execute "exit", which kills the shell in the pane. The pane becomes dead
 	// but stays visible because remain-on-exit is on.
@@ -892,7 +892,7 @@ func TestWatchPaneExitTrigger(t *testing.T) {
 	// Enable remain-on-exit so tmux keeps the pane alive (marked dead) after
 	// the shell exits. Without this, tmux destroys the pane immediately and
 	// the state read cannot observe pane_dead=1.
-	tmuxExec(t, "set-option", "-t", pane, "remain-on-exit", "on")
+	tmuxExec(t, "set-option", "-p", "-t", pane, "remain-on-exit", "on")
 
 	// Send exit asynchronously after a short delay.
 	go func() {
@@ -1050,7 +1050,7 @@ func TestChannelNotificationOnExit(t *testing.T) {
 	pane := openSlot(t, c, self, 1)
 
 	// Enable remain-on-exit so tmux keeps the pane alive after the shell exits.
-	tmuxExec(t, "set-option", "-t", pane, "remain-on-exit", "on")
+	tmuxExec(t, "set-option", "-p", "-t", pane, "remain-on-exit", "on")
 
 	// Start watch-pane in the background — it blocks until the exit trigger fires.
 	watchDone := make(chan map[string]any, 1)
