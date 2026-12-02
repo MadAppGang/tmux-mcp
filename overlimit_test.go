@@ -78,11 +78,24 @@ func requireNothingLost(t *testing.T, c *mcpClient, slotArgs map[string]any) {
 	}
 }
 
+// tmuxCountsDroppedRows reports whether the running tmux counts the rows a
+// pane's history drops at its limit. A tmux without the history_collected and
+// history_generation formats expands them to nothing.
+func tmuxCountsDroppedRows(t *testing.T, pane string) bool {
+	t.Helper()
+	out := tmuxExec(t, "display-message", "-p", "-t", pane, "#{history_collected}:#{history_generation}")
+	collected, generation, _ := strings.Cut(out, ":")
+	return collected != "" && generation != ""
+}
+
 // TestOutputOverTheHistoryLimitTmux prints 250 000 lines in a slot whose
-// history keeps 200 000 rows. The result says how many rows of the output
-// are gone, and that is exactly where the history now starts.
+// history keeps 200 000 rows. Where tmux counts the rows its history drops,
+// the result says how many rows of the output are gone, and that is exactly
+// where the history now starts. Where it does not, the result says the start
+// of the output is gone, and gives no count.
 func TestOutputOverTheHistoryLimitTmux(t *testing.T) {
-	c, _ := agentPaneFixture(t)
+	c, self := agentPaneFixture(t)
+	counted := tmuxCountsDroppedRows(t, self)
 	const slot = 6
 	requireNothingLost(t, c, map[string]any{"slot": slot, "isolated": true})
 	notes, first, held := overLimitRun(t, c, map[string]any{"slot": slot, "isolated": true}, 250000)
@@ -91,6 +104,20 @@ func TestOutputOverTheHistoryLimitTmux(t *testing.T) {
 		if m := lostRowsPattern.FindStringSubmatch(n); m != nil {
 			lost, _ = strconv.Atoi(m[1])
 		}
+	}
+	if !counted {
+		if lost != 0 {
+			t.Errorf("this tmux does not count the rows its history drops, but a note gives %d: %q", lost, notes)
+		}
+		if !containsString(notes, lostStartNote) {
+			t.Errorf("notes %q lack %q", notes, lostStartNote)
+		}
+		if first <= 1 {
+			t.Errorf("the history still starts at line %d; the run did not go over the limit", first)
+		}
+		t.Logf("measured: this tmux does not count dropped rows; the slot holds %d rows; the history starts at line %d",
+			held, first)
+		return
 	}
 	if lost == 0 {
 		t.Fatalf("no note gave the rows lost: %q", notes)

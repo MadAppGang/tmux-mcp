@@ -152,10 +152,17 @@ func TestQAOneContractOnBothBackends(t *testing.T) {
 		return shapes
 	}
 	var tm, hd []qaShape
-	t.Run("tmux", func(t *testing.T) { tm = run(t, qaTmuxWorld(t, "zsh")) })
-	t.Run("herdr", func(t *testing.T) { hd = run(t, qaHerdrWorld(t, "zsh")) })
+	tmPassed := t.Run("tmux", func(t *testing.T) { tm = run(t, qaTmuxWorld(t, "zsh")) })
+	hdPassed := t.Run("herdr", func(t *testing.T) { hd = run(t, qaHerdrWorld(t, "zsh")) })
+	if !tmPassed || !hdPassed {
+		// The failed subtest has reported why; there is nothing to compare.
+		return
+	}
 	if len(tm) != len(qaContractScript) || len(hd) != len(qaContractScript) {
-		t.Fatalf("a backend did not finish the script (tmux %d, herdr %d steps)", len(tm), len(hd))
+		// A subtest that passed without running the whole script was skipped:
+		// its shell or backend is missing here, so the two cannot be compared.
+		t.Skipf("comparing needs both backends to run the script (tmux %d, herdr %d of %d steps)",
+			len(tm), len(hd), len(qaContractScript))
 	}
 	for i, step := range qaContractScript {
 		a, b := tm[i], hd[i]

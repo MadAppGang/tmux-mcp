@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -44,6 +45,8 @@ type qaPaneWorld struct {
 func qaTmuxPaneWorld(t *testing.T) qaPaneWorld {
 	t.Helper()
 	c, self := agentPaneFixture(t)
+	// A split pane runs the shell tmux spawns, whichever one that is.
+	shell := filepath.Base(tmuxExec(t, "show-options", "-gv", "default-shell"))
 	var last = self
 	return qaPaneWorld{
 		c: c, self: self,
@@ -51,7 +54,9 @@ func qaTmuxPaneWorld(t *testing.T) qaPaneWorld {
 			p := tmuxExec(t, "split-window", "-d", "-h", "-t", last, "-P", "-F", "#{pane_id}")
 			last = p
 			tmuxExec(t, "select-layout", "-t", self, "tiled")
-			waitForIdleZsh(t, p)
+			waitForForeground(t, p, shell)
+			// Let the prompt draw and the line editor start reading.
+			time.Sleep(300 * time.Millisecond)
 			return p
 		},
 		typeIn: func(t *testing.T, pane, line string) { tmuxExec(t, "send-keys", "-t", pane, line, "Enter") },
@@ -121,13 +126,23 @@ func qaEachPaneWorld(t *testing.T, body func(t *testing.T, w qaPaneWorld)) {
 	t.Run("herdr", func(t *testing.T) { body(t, qaHerdrPaneWorld(t)) })
 }
 
+// qaAtShell reports whether a pane's foreground, as fg reads it, is its shell
+// or nothing because the pane is gone: that is, no command is running.
+func qaAtShell(fg string) bool {
+	switch fg {
+	case "", "shell", "zsh", "bash", "fish":
+		return true
+	}
+	return false
+}
+
 // qaWaitBusy waits until a pane runs something other than its shell.
 func qaWaitBusy(t *testing.T, w qaPaneWorld, pane string) {
 	t.Helper()
 	deadline := time.Now().Add(8 * time.Second)
 	for {
 		fg := w.fg(t, pane)
-		if fg != "" && fg != "shell" && fg != "zsh" && fg != "bash" && fg != "fish" {
+		if !qaAtShell(fg) {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -304,7 +319,7 @@ func TestQABorrowRules(t *testing.T) {
 			}
 			qaNoBackendWords(t, "the borrow refusal for "+what, r.Text)
 		}
-		if fg := w.fg(t, u.busy); fg == "" || fg == "shell" || fg == "zsh" {
+		if fg := w.fg(t, u.busy); qaAtShell(fg) {
 			t.Errorf("the refused busy pane no longer runs its command (foreground %q)", fg)
 		}
 
@@ -349,7 +364,7 @@ func TestQABorrowRules(t *testing.T) {
 		if !w.alive(t, u.idle) {
 			t.Fatalf("closing the borrowed slot closed the user's pane")
 		}
-		if fg := w.fg(t, u.idle); fg == "" || fg == "shell" || fg == "zsh" {
+		if fg := w.fg(t, u.idle); qaAtShell(fg) {
 			t.Errorf("closing the borrowed slot interrupted its sleep (foreground now %q)", fg)
 		}
 		if _, still := listedSlots(t, w.c)[slotNum]; still {

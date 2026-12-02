@@ -160,8 +160,8 @@ fields keep their meaning: `exitStatus` (`"exited"`, `"running"`, `"unknown"`),
   whole `capture-pane` call).
 - **Output over the history limit.** When a command prints more than the pane keeps,
   the result says so: `the command printed more than the pane's history keeps; the
-  first N rows of its output are gone` on tmux, where the count is known, and `…; the
-  start of its output is gone` on herdr, where it is not.
+  first N rows of its output are gone` on tmux 3.8 and later, where the count is known,
+  and `…; the start of its output is gone` on older tmux and on herdr, where it is not.
 - **Exit codes from history.** In a pane the server did not start, such as a borrowed
   pane, the exit code comes from the shell's history database (Atuin) when the pane's
   shell records into it, and `atuin` and `sqlite3` are on the server's `PATH`. The

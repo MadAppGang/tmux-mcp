@@ -12,8 +12,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Install tmux, fish and sqlite3
-        run: sudo apt-get update && sudo apt-get install -y tmux fish sqlite3
+      - name: Install tmux, fish, sqlite3 and zsh
+        run: sudo apt-get update && sudo apt-get install -y tmux fish sqlite3 zsh
       - name: Start tmux server
         run: tmux new-session -d -s ci
       - name: Build
