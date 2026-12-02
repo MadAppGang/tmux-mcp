@@ -126,9 +126,15 @@ func TestHerdrExitStatusFollowsThePanesShell(t *testing.T) {
 // ---- The status does not cut the output short ----
 
 // TestBackgroundOutputIsKept is a command that leaves a background job
-// writing to its output after the command itself is done. The job holds the
-// pipe to tee open, and its output belongs to the result as much as the
-// foreground's does.
+// writing to its output after the command itself is done.
+//
+// In a slot whose shell the server started, the command runs in that shell,
+// so the job is the shell's own: the call returns when the command line is
+// done, with what the foreground printed, and the job keeps running in the
+// slot and prints there later, as it would for a user at that prompt.
+//
+// Under the wrapper the job holds the pipe to tee open, and its output belongs
+// to the result as much as the foreground's does.
 //
 // REGRESSION: the status was written before tee finished, so the call returned without what a background job printed later
 func TestBackgroundOutputIsKept(t *testing.T) {
@@ -136,33 +142,55 @@ func TestBackgroundOutputIsKept(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	for _, tc := range []struct{ name, command string }{
-		{"zsh", ""},
-		{"bash", "exec " + bash + " --norc --noprofile"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c, _ := agentPaneFixture(t)
-			if tc.command != "" {
-				useDefaultCommand(t, tc.command)
-			} else {
-				requireZshPanes(t)
+	const command = "(sleep 3; printf 'late\\n') & printf 'early\\n'"
+	t.Run("zsh", func(t *testing.T) {
+		c, _ := agentPaneFixture(t)
+		requireZshPanes(t)
+		started := time.Now()
+		out, _ := runExec(t, c, map[string]any{"command": command})
+		took := time.Since(started)
+		if !strings.Contains(out.Output, "early") {
+			t.Errorf("output %q, want early", out.Output)
+		}
+		if strings.Contains(out.Output, "late") || took >= 3*time.Second {
+			t.Errorf("the call waited %v for the slot shell's background job (output %q); "+
+				"it must return when the command line is done", took.Round(time.Millisecond), out.Output)
+		}
+		if out.ExitCode != 0 {
+			t.Errorf("exit code %d, want 0", out.ExitCode)
+		}
+		// The job is still the slot shell's, and prints into the slot.
+		deadline := time.Now().Add(8 * time.Second)
+		for !strings.Contains(captureOf(t, c, map[string]any{"slot": 1}), "late") {
+			if time.Now().After(deadline) {
+				t.Fatalf("the background job never printed into the slot: %q",
+					captureOf(t, c, map[string]any{"slot": 1}))
 			}
-			out, _ := runExec(t, c, map[string]any{
-				"command": "(sleep 3; printf 'late\\n') & printf 'early\\n'",
-			})
-			if !strings.Contains(out.Output, "early") || !strings.Contains(out.Output, "late") {
-				t.Errorf("output %q, want both early and late", out.Output)
-			}
-			if out.ExitCode != 0 {
-				t.Errorf("exit code %d, want 0", out.ExitCode)
-			}
-		})
-	}
+			time.Sleep(200 * time.Millisecond)
+		}
+	})
+	t.Run("bash", func(t *testing.T) {
+		c, _ := agentPaneFixture(t)
+		useDefaultCommand(t, "exec "+bash+" --norc --noprofile")
+		out, _ := runExec(t, c, map[string]any{"command": command})
+		if !strings.Contains(out.Output, "early") || !strings.Contains(out.Output, "late") {
+			t.Errorf("output %q, want both early and late", out.Output)
+		}
+		if out.ExitCode != 0 {
+			t.Errorf("exit code %d, want 0", out.ExitCode)
+		}
+	})
 }
 
 // TestErrexitShellReportsTheStatus runs failing commands in shells with
 // errexit set. errexit must not take the status write down with the command,
 // and it must still stop the command where it would stop it typed directly.
+//
+// Under the wrapper (bash -e started by a default command) the command runs in
+// a subshell, so the slot's shell survives every failure. In a slot whose
+// shell the server started (zsh), the command runs in that shell, so errexit
+// ends the shell on a failure: the result carries the command's exit code and
+// the note that the shell exited, and the next call opens a new pane.
 //
 // REGRESSION: under errexit a failing command ended the wrapper before it wrote its status, so false was reported as an unreadable -1
 // REGRESSION: the command ran as an if condition, where errexit never fires, so false; printf ran the printf and returned 0
@@ -171,9 +199,27 @@ func TestErrexitShellReportsTheStatus(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	for _, tc := range []struct{ name, command, rc string }{
-		{"bash -e", "exec " + bash + " --noprofile --norc -e", ""},
-		{"zsh with errexit", "", "setopt errexit\n"},
+	type step struct {
+		command    string
+		code       int
+		shellEnded bool
+	}
+	for _, tc := range []struct {
+		name, command, rc string
+		steps             []step
+	}{
+		{"bash -e", "exec " + bash + " --noprofile --norc -e", "", []step{
+			{"false", 1, false},
+			{"exit 42", 42, false},
+			{"true", 0, false},
+			{"false; printf 'should-not-run\\n'", 1, false},
+		}},
+		{"zsh with errexit", "", "setopt errexit\n", []step{
+			{"false", 1, true},
+			{"exit 42", 42, true},
+			{"true", 0, false},
+			{"false; printf 'should-not-run\\n'", 1, true},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.rc != "" {
@@ -183,15 +229,7 @@ func TestErrexitShellReportsTheStatus(t *testing.T) {
 			if tc.command != "" {
 				useDefaultCommand(t, tc.command)
 			}
-			for _, want := range []struct {
-				command string
-				code    int
-			}{
-				{"false", 1},
-				{"exit 42", 42},
-				{"true", 0},
-				{"false; printf 'should-not-run\\n'", 1},
-			} {
+			for _, want := range tc.steps {
 				out, texts := runExec(t, c, map[string]any{"command": want.command})
 				if out.ExitCode != want.code {
 					t.Errorf("%s returned exit code %d, want %d", want.command, out.ExitCode, want.code)
@@ -199,7 +237,11 @@ func TestErrexitShellReportsTheStatus(t *testing.T) {
 				if strings.Contains(out.Output, "should-not-run") {
 					t.Errorf("%s kept running after false under errexit: %q", want.command, out.Output)
 				}
-				if len(texts) > 1 {
+				notes := strings.Join(texts[1:], "\n")
+				switch {
+				case want.shellEnded && (len(texts) != 2 || notes != shellExitedNote):
+					t.Errorf("%s: notes %q, want exactly the shell-exited note", want.command, texts[1:])
+				case !want.shellEnded && len(texts) > 1:
 					t.Errorf("%s carried a note: %q", want.command, texts[1:])
 				}
 			}
@@ -218,6 +260,9 @@ func TestCommandWithItsOwnExitTrap(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
+	// In a slot whose shell the server started, the command runs in that
+	// shell, so the trap is the slot shell's: it does not fire when the
+	// command ends, the shell keeps it, and it fires when the shell exits.
 	t.Run("zsh", func(t *testing.T) {
 		c, _ := agentPaneFixture(t)
 		requireZshPanes(t)
@@ -229,9 +274,19 @@ func TestCommandWithItsOwnExitTrap(t *testing.T) {
 			if out.ExitCode != want.code || len(texts) > 1 {
 				t.Errorf("%s returned exit code %d (%q), want %d", want.command, out.ExitCode, texts, want.code)
 			}
-			if !strings.Contains(out.Output, "mine") {
-				t.Errorf("%s: the command's own trap did not run: %q", want.command, out.Output)
+			if strings.Contains(out.Output, "mine") {
+				t.Errorf("%s: the trap fired when the command ended, not with the slot shell: %q",
+					want.command, out.Output)
 			}
+		}
+		out, _ := runExec(t, c, map[string]any{"command": "trap"})
+		if !strings.Contains(out.Output, "echo mine") {
+			t.Errorf("the slot shell does not hold the command's EXIT trap: trap printed %q", out.Output)
+		}
+		out, texts := runExec(t, c, map[string]any{"command": "exit 4"})
+		if out.ExitCode != 4 || !strings.Contains(strings.Join(texts[1:], "\n"), shellExitedNote) {
+			t.Errorf("exit 4 in a shell with an EXIT trap = %d %q, want 4 and the shell-exited note",
+				out.ExitCode, texts)
 		}
 	})
 	t.Run("bash -e, failing", func(t *testing.T) {
@@ -356,8 +411,16 @@ func teeOutFile(rootPID string) string {
 // exit file should be, so no status line ever comes. Both commands finish, so
 // the call must end promptly with exit code -1 and say why.
 //
+// The exit file belongs to the wrapper, which runs where the slot's shell has
+// no prompt hook. The slot here runs bash from a default command, so the
+// server injects nothing into it and every command takes the wrapper.
+//
 // REGRESSION: an exit file that never held a number kept execute-command polling forever
 func TestUnreadableExitStatusEndsTheWait(t *testing.T) {
+	bash, err := lookBash()
+	if err != nil {
+		t.Skip(err)
+	}
 	for _, tc := range []struct {
 		name  string
 		spoil func(string) error
@@ -372,6 +435,7 @@ func TestUnreadableExitStatusEndsTheWait(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, self := agentPaneFixture(t)
+			useDefaultCommand(t, "exec "+bash+" --norc --noprofile")
 			runExec(t, c, map[string]any{"command": "true"})
 			var exitFile string
 			spoiled := spoilExitFile(t, slotPaneID(t, self, 1), func(path string) error {

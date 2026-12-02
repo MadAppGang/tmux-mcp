@@ -33,10 +33,12 @@ Add to your MCP client config (`~/.claude/settings.json` for Claude Code):
 Get a terminal and run something in it — no setup call, no handle to carry:
 
 ```json
-// A pane beside the agent is created on first use. Synchronous: blocks until
-// the command finishes, and returns output plus the exit code.
+// A pane beside the agent is created on first use. The pane shows only
+// "go build ./...". The call blocks until the command finishes, and returns
+// output plus the exit code.
 {"tool": "execute-command", "params": {"command": "go build ./..."}}
-// → {"slot": 1, "created": true, "output": "", "exitCode": 0, "timedOut": false}
+// → {"slot": 1, "created": true, "output": "", "exitCode": 0, "timedOut": false,
+//    "totalLines": 0, "hasEarlier": false, "earlierOffset": null}
 
 // The same slot is the same pane next time.
 {"tool": "capture-pane", "params": {}}
@@ -64,7 +66,7 @@ This project solves those four problems directly.
 | | nickgnd/tmux-mcp | ht-mcp | mcp-interactive-terminal | **tmux-mcp (this)** |
 |---|---|---|---|---|
 | Language | TypeScript | Rust | Node.js | **Go** |
-| Tools | 13 | 6 | 7 | **13** |
+| Tools | 13 | 6 | 7 | **14** |
 | Dependencies | Node.js / npx | None | Node.js + node-pty | **None (single binary)** |
 | Binary size | ~node_modules | ~4MB | ~node_modules | **~7MB** |
 | Async monitoring | No | No | No | **Yes (blocking tools with progress notifications)** |
@@ -73,7 +75,7 @@ This project solves those four problems directly.
 | Addressing | pane IDs the agent must track | one session | one shell | **Stable slot numbers; no IDs anywhere** |
 | Invisible panes | No | Only invisible | Only invisible | **Either, per slot (`isolated`)** |
 | Works beside the user | No | No | No | **Yes — panes open in the window they are looking at** |
-| execute-command | Polling | N/A | Heuristic | **Synchronous (blocks until the exit code is written)** |
+| execute-command | Polling | N/A | Heuristic | **Synchronous: types the bare command, returns when the shell reports its exit code** |
 
 **ht-mcp** is fast and dependency-free but works only with headless terminals it creates
 itself. It cannot attach to existing sessions or manage pane layouts.
@@ -118,7 +120,8 @@ These rules hold for every slot.
 
 - **The same slot is the same pane, every time.** A dev server started in slot 2 is still
   running in slot 2 on the next call. That is what makes a bare number sufficient.
-- **A slot is never the agent's own pane, and never one the user opened.** Resolution
+- **A slot is never the agent's own pane, and never one the user opened, unless the agent
+  borrows it by name** ([list-panes and borrow](#list-panes-and-borrowing-a-users-pane)). Resolution
   reuses the pane already in the slot, reclaims an idle pane this agent session opened
   earlier that holds no slot, or creates a new one. A pane counts as the session's only
   when it carries the server's marks with this session's name in them. A shell the user
@@ -348,6 +351,9 @@ into that window keeps the window alive and is never touched.
 It also sweeps the session's panes that never received a slot number, such as a pane
 left by a call that failed halfway.
 
+A borrowed slot is never killed. `close-pane` releases it with `action: "released"`: the
+server clears its marks and sends no keys, so whatever the user left in it stays.
+
 Closing a slot that was never opened is not an error; it answers `action: "none"`. So
 does a slot whose pane belongs to no session: a pane an older server opened, or a shell an
 older version took over. Those are left exactly as they are. The pane the server itself
@@ -402,8 +408,9 @@ window. Under herdr it can prune grid stamps; that affects only grid membership,
 
 ## Tool reference
 
-Thirteen tools. The six that can open a pane take `isolated` and `window`; the four that
-read take a slot that must already exist; `list-slots` and `notify` take no pane at all.
+Fourteen tools. The six that can open a pane take `isolated` and `window`; the four that
+read take a slot that must already exist; `list-slots`, `list-panes` and `notify` take no
+pane at all.
 Every wait argument is in seconds, defaults as listed, and is capped at 1500
 ([Waits](#waits-are-capped-at-1500-seconds)).
 
@@ -411,8 +418,8 @@ Every wait argument is in seconds, defaults as listed, and is capped at 1500
 
 | Tool | Purpose | Arguments | Returns |
 |---|---|---|---|
-| `open-pane` | Get a pane to work in. With no arguments returns slot 1, opening it if needed. Repeated calls for the same slot return the same pane (`created: false`) | `slot`, `isolated`, `window`, `layout`, `label` | `{slot, created, isolated, window, layout, layoutApplied}`, plus `layoutDetail` when `layoutApplied` is `false` |
-| `execute-command` | Run a shell command and wait for it to finish | `command` *(required)*, `slot`, `isolated`, `window`, `timeoutSeconds` (default 1500) | `{slot, created, output, exitCode, timedOut}`, or `{output, exitCode, timedOut}` for the one-shot `isolated`-with-no-`slot` form |
+| `open-pane` | Get a pane to work in. With no arguments returns slot 1, opening it if needed. Repeated calls for the same slot return the same pane (`created: false`). `borrow` lends a user's pane from `list-panes` as a slot | `slot`, `isolated`, `window`, `layout`, `label`, `borrow` | `{slot, created, isolated, window, layout, layoutApplied}`, plus `layoutDetail` when `layoutApplied` is `false`; `{slot, created, …, borrowed: true}` for a borrow |
+| `execute-command` | Run a shell command and wait for it to finish | `command` *(required)*, `slot`, `isolated`, `window`, `timeoutSeconds` (default 1500) | `{slot, created, output, exitCode, timedOut, totalLines, hasEarlier, earlierOffset}`, or `{output, exitCode, timedOut, totalLines}` for the one-shot `isolated`-with-no-`slot` form |
 | `send-keys` | Send keystrokes or literal text | `keys` *(required)*, `slot`, `isolated`, `window`, `literal` (default `true`), `enter` (default `false`) | `{slot, created, submit}` |
 | `run-in-repl` | Send input to a running REPL and wait for its prompt to reappear | `input` *(required)*, `promptPattern` *(required)*, `slot`, `isolated`, `window`, `timeout` (default 10) | `{slot, created, output, exited}` |
 | `start-and-watch` | Start a command and monitor until a readiness pattern matches, a trigger fires, or the timeout expires | `command` *(required)*, `pattern`, `slot`, `isolated`, `window`, `mode`, `triggers`, `timeout` (default 60) | `WatchResult` |
@@ -425,7 +432,7 @@ These four error on a slot that has not been opened. None of them accepts `isola
 
 | Tool | Purpose | Arguments | Returns |
 |---|---|---|---|
-| `capture-pane` | Read terminal text. The preferred tool for output, logs and anything textual. On a full-screen program, `lines` returns the program's screen only | `slot`, `lines`, `colors` | raw text, plus `structuredContent` `{slot, content}` with the same text |
+| `capture-pane` | Read terminal text. The preferred tool for output, logs and anything textual. On a full-screen program, `lines` returns the program's screen only | `slot`, `lines`, `offset`, `colors` | raw text, plus `structuredContent` `{slot, content}` with the same text; with `lines` or `offset`, also `{offset, rows, totalLines, hasEarlier, earlierOffset, partialFirstLine}` ([Long output](#long-output-capture-pane-offset)) |
 | `screenshot-pane` | Render a PNG with full ANSI colors and layout via xterm.js. Use only when visual appearance matters | `slot`, `theme`, `output` | image, file path or HTML, plus `structuredContent`: `{slot}` for an image, `{slot, content}` for a text result, none on an error |
 | `pane-state` | OS-level process state — alive, waiting for input, exit code | `slot` | `{slot, panePid, foregroundPid, foregroundCmd, isAlive, waitingForInput, exitCode}` |
 | `watch-pane` | Monitor an already-open pane until a trigger fires | `slot`, `mode`, `triggers`, `timeout` (default 60) | `WatchResult` (no `created`) |
@@ -435,12 +442,14 @@ These four error on a slot that has not been opened. None of them accepts `isola
 | Tool | Purpose | Arguments | Returns |
 |---|---|---|---|
 | `list-slots` | What this agent session has open, and what is running in each, sorted by slot. Other sessions' panes and the user's own panes are not listed | — | `[{slot, isolated, window, origin, foregroundCmd, isAlive}]` |
-| `close-pane` | Close a slot of any kind. Panes this session created are killed; panes that belong to no session are left alone | `slot` (a number or `"all"`) | `[{slot, action, detail}]`, where `action` is `killed`, `released`, `none` or `error` |
+| `list-panes` | Every pane in the agent's own window or tab: its own pane, its slots, other agents' slots and the user's panes, with what runs in each | `screen` (default `true`) | `[{ref, role, slot, kind, state, command, agent, cwd, screen}]` |
+| `close-pane` | Close a slot of any kind. Panes this session created are killed; borrowed panes are released with no keys sent; panes that belong to no session are left alone | `slot` (a number or `"all"`) | `[{slot, action, detail}]`, where `action` is `killed`, `released`, `none` or `error` |
 | `notify` | Show a transient message to the user. One-way: it cannot report anything about the terminal | `message` *(required)*, `duration` | text |
 
-**execute-command** wraps your command with `tee` and an exit-code file, and blocks
-synchronously until the command finishes and that file is written. Output and exit code come back in one response —
-no polling, no separate result-fetch call.
+**execute-command** types your command into the slot as it is and blocks until it
+finishes. Output and exit code come back in one response — no polling, no separate
+result-fetch call. [How commands run](#how-commands-run) explains how the server learns
+the end and reads the output.
 
 **send-keys** separates literal text (`literal: true`, the default) from tmux key names
 (`literal: false`). This fixes the original project's issue where `C-c` was sent as five
@@ -450,9 +459,149 @@ literal characters instead of an interrupt signal. To cancel a running process:
 {"tool": "send-keys", "params": {"keys": "C-c", "literal": false}}
 ```
 
-`list-slots` reports `origin: "created"` for every slot it lists. The other value,
+`list-slots` reports `origin: "created"` for a pane this server opened and
+`origin: "borrowed"` for a user's pane lent with `open-pane` `borrow`. The third value,
 `"adopted"`, named a shell an older version took over; such panes belong to no session
 now, so they are not listed.
+
+### How commands run
+
+`execute-command`, `start-and-watch` and the one-shot form type the command as it is,
+then Enter. The pane shows the command you sent and nothing else:
+
+```json
+{"tool": "execute-command", "params": {"slot": 2, "command": "npm test -- --silent"}}
+// slot 2 shows:  ~/app $ npm test -- --silent
+```
+
+A pane the server starts gets a prompt hook through the environment it starts with:
+`ZDOTDIR` for zsh, `PROMPT_COMMAND` for bash (3.2 included), `XDG_DATA_DIRS` for fish.
+The user's own rc still runs in full, and the pane counts as ready at its first prompt,
+after that rc. When a command ends, the hook writes its exit status, and the call returns
+at once. The server reads the output from the pane. While the command runs, `capture-pane`
+reads it at any time.
+
+The command runs in the slot's own shell, as if you had typed it there:
+
+| You run | Effect |
+|---|---|
+| `cd`, `export`, `source .venv/bin/activate`, `set -e`, `trap` | Changes the slot's shell, for every later command |
+| `sleep 60 &` | The job stays in the slot's shell |
+| `exit 3` | Ends the slot's shell. The result gives code 3 and the note `the pane's shell exited when the command ended, so the pane is gone; the next call into this slot opens a new one` |
+
+Slots the server starts also set `PAGER=cat` and `GIT_PAGER=cat`, so `git log` typed in a
+visible slot gets no pager. History expansion is off: bash and zsh leave a `!` as it is.
+zsh spelling correction is off, and `PROMPT_EOL_MARK` is empty.
+
+Not every command can take this path:
+
+| Case | What runs |
+|---|---|
+| A pane the server did not start, such as a borrowed one, whose shell records into the shell's history database | The bare command. The exit code comes from history ([Limits](#limits)) |
+| A multi-line command, a heredoc, a line ending in a backslash, a line the shell would not parse | The 2.3.0 wrapper line, in a subshell (under fish, a child `fish`) |
+| A shell that is not zsh, bash or fish, or whose hook did not install | The 2.3.0 wrapper line |
+| `start-and-watch` into a pane whose foreground is not its shell at a prompt (ssh, a REPL) | The bare command; `exitStatus` is `unknown` |
+| `execute-command` into a pane whose foreground is a program other than a shell (ssh, a REPL) | The bare command, as that program's input. The output is what the pane printed until it stopped changing for 500 ms; `exitCode` is -1, with a note |
+
+A second call into a slot while another call works there waits for it. When its own wait
+ends first, it answers `the slot is busy with another call, and nothing was typed; try
+again`.
+
+A call into a slot where a command this server started is still running types nothing:
+a command `execute-command` left running when it timed out, or the command the latest
+`start-and-watch` started. `execute-command` and `start-and-watch` answer `the slot is
+busy: an earlier command is still running in it, and nothing was typed; wait for it to end
+with watch-pane, or interrupt it with send-keys`. A program started some other way, such
+as ssh or a REPL opened with `send-keys`, still gets the bare text as its input.
+
+### Long output: capture-pane offset
+
+A command result holds at most the last 1000 lines of output. Rows the terminal wrapped
+are joined into one line. Three fields say what lies above:
+
+| Field | Meaning |
+|---|---|
+| `totalLines` | Lines of output, counted up to the command line in the pane's history; `null` when that line is no longer in the history |
+| `hasEarlier` | The output began above the lines returned |
+| `earlierOffset` | The `capture-pane` `offset` that reads the rows just above; `null` otherwise |
+
+With `hasEarlier`, a text item says `earlier lines: capture-pane offset=N`. Read the rest
+page by page:
+
+```json
+{"tool": "capture-pane", "params": {"slot": 2, "offset": 1000}}
+// → text of the 1000 rows that end 1000 rows above the bottom, with
+//   structuredContent {"slot": 2, "content": "…", "offset": 1000, "rows": 1000,
+//   "totalLines": 4000, "hasEarlier": true, "earlierOffset": 2000}
+// plus the text item: earlier lines: capture-pane offset=2000
+```
+
+| Arguments | Returns |
+|---|---|
+| none | The visible screen |
+| `lines: N` | The last N lines, at most 1000. Wrapped rows joined, blank rows at the bottom dropped. The same on tmux and herdr |
+| `offset: N` | A page of `lines` rows (default and at most 1000) that ends N rows above the last row. 0 is the bottom |
+| `lines` with `colors: true` | The last N lines with ANSI colors, without the paging fields |
+
+Offsets count rows, not lines. When a page starts inside a wrapped line,
+`partialFirstLine` is `true` and a note says so. When the pane printed during the read,
+the note `the pane printed while it was read; offsets may have moved` comes too.
+
+Offset reads are plain text. A negative offset is refused, and so is an offset read of a
+full-screen program, whose screen has no history. A read waits up to 3 seconds for a call
+already working in the slot.
+
+### list-panes and borrowing a user's pane
+
+`list-panes` shows every pane in the agent's own window or tab:
+
+```json
+{"tool": "list-panes", "params": {"screen": false}}
+// → [{"ref": "p1", "role": "self", "state": "agent", "command": "claude",
+//     "agent": "claude", "cwd": "/home/dev/shop"},
+//    {"ref": "p2", "role": "slot", "slot": 1, "kind": "beside", "state": "idle",
+//     "command": "zsh", "cwd": "/home/dev/shop"},
+//    {"ref": "p3", "role": "user", "state": "idle", "command": "zsh",
+//     "cwd": "/home/dev/shop/api"}]
+```
+
+| Field | Meaning |
+|---|---|
+| `ref` | `p1`, `p2`, …: names the pane for the server's lifetime. Never reused; a pane whose process changes gets a new ref |
+| `role` | `self`, `slot`, `other-agent-slot` or `user` |
+| `slot`, `kind` | For this session's slots: the number, and `beside`, `window`, `isolated` or `borrowed` |
+| `state` | `idle` (its shell at a prompt), `running` or `agent` |
+| `command` | The foreground program |
+| `agent` | The coding agent running there, when one is |
+| `cwd` | The working directory |
+| `screen` | The visible text; left out with `screen: false` |
+
+Borrow an idle user pane with `open-pane`:
+
+```json
+{"tool": "open-pane", "params": {"borrow": "p3"}}
+// → {"slot": 2, "created": false, "isolated": false, "window": false,
+//    "layout": "", "layoutApplied": false, "borrowed": true}
+```
+
+The slot is the one you name, or the lowest free slot from 2. Nothing is typed into the
+pane, and its title stays the user's. The server checks the pane again at borrow time:
+
+| Pane | Answer |
+|---|---|
+| The agent's own | `pane p1 is this agent's own pane` |
+| Another agent's slot | `pane pN belongs to another agent` |
+| Already this session's slot | `pane pN is already slot N` |
+| Running an agent | `pane pN is running an agent (claude); only a pane at a shell prompt can be borrowed` |
+| Running a command | `pane pN is running make; borrow it when it is back at a prompt` |
+| Gone, unknown ref, or its process changed | `pane pN is gone; call list-panes again` |
+| Slot already open | `slot N is already open; close it first or borrow into another slot` |
+
+`isolated`, `window` and `layout` are refused beside `borrow`. A borrowed pane is never
+killed, never sent C-c and never swept, on either multiplexer. `close-pane` releases it
+with no keys sent, and a server restart leaves it as it is. Commands in it run bare, and
+their exit codes come from the shell's history when it records them; otherwise they take
+the wrapper path.
 
 ### send-keys: did the line run?
 
@@ -507,6 +656,9 @@ when the request carried a `_meta.progressToken`; each notification carries that
   "exitCode": 3,
   "timeout": 60,
   "timeoutClamped": false,
+  "totalLines": 42,
+  "hasEarlier": false,
+  "earlierOffset": null,
   "paneState": {
     "panePid": 12345,
     "foregroundPid": 12345,
@@ -518,8 +670,11 @@ when the request carried a `_meta.progressToken`; each notification carries that
 ```
 
 `created` appears on `start-and-watch`, which can open a pane, and never on `watch-pane`,
-which cannot. `output` is the screen text. It can include the line the server typed to
-start the command, and the `$ <command>` line the wrapper printed. The triggers skip both.
+which cannot. `output` is at most the last 1000 lines the pane printed during the watch,
+with `totalLines`, `hasEarlier` and `earlierOffset` as for `execute-command`
+([Long output](#long-output-capture-pane-offset)). For a command that is back at the
+shell, the trailing prompt is dropped. On the wrapper path, `output` can include the line
+the server typed and the `$ <command>` line the wrapper printed; the triggers skip both.
 
 Both exit fields are about one command: the one the latest `start-and-watch` started in
 the slot, in this server process. A command typed later, by the user or with `send-keys`,
@@ -536,30 +691,28 @@ A watch that ends on `timeout` while the command still runs says `running`. Call
 ends. When the status is unknown because another command started in the slot during the
 watch, the detail ends with `another command was started in the slot`.
 
-`start-and-watch` gets the status by typing one short line that sources a script the
-server wrote. The script prints `$ <command>`, runs the command in a subshell, and writes
-its status to a file. Under fish it runs the command in a child `fish` instead. Two things
-follow:
-
-- **`cd`, `export`, `source .venv/bin/activate` and `nvm use` do not persist.** They
-  change the subshell, which ends with the command. To change the slot's shell itself, use
-  `send-keys` with `enter: true`.
-- **The fish child is non-interactive.** It reads `config.fish` without its interactive
-  branch, so abbreviations and functions defined only for interactive shells are missing.
+In a slot the server started, `start-and-watch` types the bare command and the prompt
+hook reports its status ([How commands run](#how-commands-run)). `cd` and `export` persist,
+and `exit` ends the slot. On the wrapper path the server types one short line that sources
+a script it wrote. The script prints `$ <command>`, runs the command in a subshell (under
+fish, in a non-interactive child `fish`), and writes its status to a file. There `cd` and
+`export` do not persist.
 
 The status is `unknown` in these cases:
 
 | Case | Why |
 |---|---|
-| A command typed with `send-keys` | Only `start-and-watch` wraps a command |
-| The pane's foreground is not its shell at a prompt: ssh, `docker exec`, a REPL | The server types the bare command there, because the wrapper is shell syntax |
+| A command typed with `send-keys` | Only `start-and-watch` records a command |
+| The pane's foreground is not its shell at a prompt: ssh, `docker exec`, a REPL | The server types the bare command there, and no shell reports its end |
+| A pane the server did not start, with no finished record in the shell's history | Nothing reports the code ([Limits](#limits)) |
 | The pane's shell is csh or tcsh | The wrapper is written for bash, zsh, sh, dash, ksh and fish |
 | The server restarted between the start and the watch | The record of the command lives in the server process |
 | The command ran `exec` over the shell | No shell is left to write the status |
 
-In a pane narrower than 64 columns the typed line or the printed marker wraps, and part of
-it can reach the triggers. A `pattern` or the `error` trigger can then match the echo.
-`execute-command` keeps its own `exitCode`, which these limits do not touch.
+On the wrapper path, in a pane narrower than 64 columns, the typed line or the printed
+marker wraps, and part of it can reach the triggers. A `pattern` or the `error` trigger
+can then match the echo. `execute-command` keeps its own `exitCode`, which these limits do
+not touch.
 
 ### Waits are capped at 1500 seconds
 
@@ -585,6 +738,44 @@ Timed out after 1500s (the longest one call can wait; 3600 was asked for). Watch
 one second, is refused: the message starts `timeout must be a number of seconds` or
 `timeout must be at least 1 second`. For a dev server or a build that runs longer, call `watch-pane` again on the
 same slot.
+
+### Limits
+
+How much output a pane keeps depends on the multiplexer and on who started the pane:
+
+| Pane | History it keeps |
+|---|---|
+| Isolated slot (a tmux server of the server's own) | 200000 lines |
+| Window or beside slot under tmux 3.8 | The session's `history-limit`, 2000 by default. tmux 3.8 applies the session's value to a pane for as long as it lives |
+| Any pane under herdr | herdr's server-wide scrollback, `[advanced] scrollback_limit_bytes`, 10 MB by default. That held about 19 000 rows of short lines when measured |
+
+To keep more in visible tmux slots, raise the session's limit yourself:
+
+```bash
+tmux set-option -t "$(tmux display -p '#S')" history-limit 50000
+```
+
+When a command prints more than the pane keeps, the result says so. On tmux the count is
+known: `the command printed more than the pane's history keeps; the first N rows of its
+output are gone`. On herdr it is not, and the note ends `the start of its output is gone`.
+
+herdr pages are read from any row without scrolling the user's view. A 1000-row page
+took about 85 ms per `capture-pane` call when measured.
+
+**Exit codes from history.** A pane the server did not start, such as a borrowed one, has
+no prompt hook. Its exit codes come from the shell's history database (Atuin) when all of
+these hold:
+
+- [ ] the pane's shell records into it (`atuin init` in that shell's rc);
+- [ ] `atuin` and `sqlite3` are on the server's `PATH`;
+- [ ] the shell is zsh, bash or fish, at its prompt.
+
+The command counts as ended when the shell is back in the foreground. The server then
+waits up to 1500 ms for the finished record; measured under load, it took at most 1.05
+seconds. When no record arrives in that time, `start-and-watch` reports `exitStatus:
+"unknown"` with `exitCode: null` and the detail `the command ended; its exit code could
+not be read`, and `execute-command` returns `exitCode: -1` with its unreadable note. When
+any condition fails, the pane takes the wrapper path.
 
 ## Smart trigger system
 
@@ -628,7 +819,7 @@ says `running`:
 //    "exitStatus": "exited", "exitCode": 1, "timeout": 600, "timeoutClamped": false, ...}
 ```
 
-The `exit` trigger fires on a command's end only for a command `start-and-watch` wrapped.
+The `exit` trigger fires on a command's end only for a command `start-and-watch` started.
 When the status is `unknown` for one of the reasons above, use `shell` to stop when the
 pane's shell is back in the foreground.
 
@@ -772,15 +963,16 @@ pane — and the next `run-in-repl` would be talking to a bare shell.
   "command": "go build ./...",
   "isolated": true
 }}
-// success → {"output": "", "exitCode": 0, "timedOut": false}
-// failure → {"output": "./main.go:12: syntax error", "exitCode": 1, "timedOut": false}
+// success → {"output": "", "exitCode": 0, "timedOut": false, "totalLines": 0}
+// failure → {"output": "./main.go:12: syntax error", "exitCode": 1, "timedOut": false,
+//            "totalLines": 1}
 ```
 
 No polling. No parsing return values from a separate call. The exit code is in the response.
 
-`execute-command` tees stdout+stderr to a temp file and writes the exit code to another,
-whose appearance is what completes the call, so the exit code accurately reflects the
-original command even through pipelines.
+The one-shot pane is spawned with the prompt hook like any other, so it too types only
+`go build ./...`. Its result has `totalLines` but no `earlierOffset`: the pane is gone, so
+there is nothing left to page through.
 
 ### 4. Coaching display pane
 
@@ -840,16 +1032,16 @@ This project started as a port of [nickgnd/tmux-mcp](https://github.com/nickgnd/
 | Input detection | None; agent regexes screen text | Native OS: `/proc/wchan` (Linux), `sysctl kern.proc.pid` (macOS) |
 | send-keys vs execute | Overloaded `execute-command` with `rawMode`+`noEnter` flags | Separate `send-keys` (text or key names) and `execute-command` |
 | C-c handling | Issue #31: sends literal "C-c" instead of SIGINT | `send-keys` with `literal: false` interprets `C-c` as interrupt |
-| Consecutive commands | Issue #28: unreliable | Each call gets its own UUID-named output and exit-code files |
+| Consecutive commands | Issue #28: unreliable | One call at a time per slot; each command's end comes from the shell's prompt hook |
 | Addressing | Agent tracks pane IDs and passes them back | A slot number the caller picks; the server holds the mapping |
 | Async monitoring | None | Smart triggers with progress notifications and optional channel push |
 | Runtime | Node.js / npx | Single 7MB Go binary |
-| Tool count | 13 | 13 |
+| Tool count | 13 | 14 |
 
 The polling model requires an agent to call `get-command-result` in a loop, wasting round
 trips and complicating timeout handling. Here the wait happens inside the server process
-instead — it watches for the command's exit-code file — so the agent gets the result in a
-single call.
+instead — it waits for the shell to report the command's end — so the agent gets the
+result in a single call.
 
 ## Configuration
 
@@ -857,9 +1049,12 @@ single call.
 tmux-mcp [--shell-type bash|zsh|fish] [--backend auto|tmux|herdr] [--channel] [--version]
 ```
 
-`execute-command` captures a command's exit status with a wrapper spelled for the shell
-the pane really runs, read from the pane's own process: one POSIX form for bash, zsh, sh,
-dash and ksh, and `$status` for fish. The command runs in a subshell whose EXIT trap
+In a slot the server started, a command's exit status comes from the prompt hook
+([How commands run](#how-commands-run)), and this section does not apply.
+
+On the wrapper path, `execute-command` captures the status with a wrapper spelled for the shell the pane
+really runs, read from the pane's own process: one POSIX form for bash, zsh, sh, dash and
+ksh, and `$status` for fish. The command runs in a subshell whose EXIT trap
 records its status, so `exit` and errexit cannot skip it, and errexit stops the command
 where it would stop it typed directly. The status is published only once `tee` has
 exited, so the output includes what a background job printed after the command
@@ -889,12 +1084,12 @@ the same under either: no tool, argument or response says which multiplexer is r
 section below.
 
 There are no MCP resources and no tool-group switch: the server registers one surface of
-thirteen tools and nothing else.
+fourteen tools and nothing else.
 
 ## Running under herdr
 
 The server also runs inside herdr, the terminal multiplexer, with the same
-thirteen tools and the same slots. Nothing in the tool surface changes; slot 1 opens beside
+fourteen tools and the same slots. Nothing in the tool surface changes; slot 1 opens beside
 the agent's herdr pane exactly as it does beside a tmux pane.
 
 **Detection.** With `--backend auto`, each multiplexer's claim is read from the
@@ -1029,8 +1224,14 @@ go test ./...          # full suite (tmux must be running)
 | `herdr_registry.go`, `herdr_lock_*.go` | The herdr slot-record state file, its witness check, and the file lock that serialises writes |
 | `herdr_owners.go` | The herdr owners file: which agent session owns each slot, and its kind |
 | `session.go` | The agent session: the parent process's pid and start time, and the refusals when it cannot be read or has ended |
-| `tracked_run.go`, `run_dir_*.go` | `start-and-watch`'s exit status: the wrapper script, the per-slot record of the started command, and the sweep of run directories left by dead servers |
-| `agent_tools.go` | The thirteen tool registrations and their handlers |
+| `tracked_run.go`, `run_dir_*.go` | `start-and-watch`'s exit status: the per-slot record of the started command, its hooked and wrapper paths, and the sweep of run directories left by dead servers |
+| `shell_integration.go`, `shellhooks/` | The prompt hook: the zsh, bash and fish bootstraps, the environment a spawned pane starts with, the per-pane lock, and the sweep of slot dirs left by dead servers |
+| `exec_hooked.go` | `execute-command` on the hooked path: when a command can be typed bare, and the wait for the hook's status |
+| `exit_history.go` | Exit codes from the shell's history for panes the server did not start |
+| `transcript.go` | Cutting a command's output out of the pane: the 1000-line window and its notes |
+| `pane_pages.go` | `capture-pane` `lines` and `offset` reads |
+| `list_panes.go` | `list-panes`, its refs, and `open-pane` `borrow` |
+| `agent_tools.go` | Thirteen of the tool registrations and their handlers |
 | `helper_panes.go` | Helper-pane policy: slot resolution, reclaim, placement, ownership marks, teardown, waiting for a shell and confirming typed input landed, `execute-command`'s run-and-wait |
 | `pane_arg.go` | The shared `slot`/`isolated` argument parser, the retired-argument rejection, and the response types |
 | `channel.go` | Channel mode: `ChannelEmitter`, notifications, instructions |
@@ -1069,15 +1270,43 @@ go test ./...          # full suite (tmux must be running)
 | `probe_test.go` | The tmux and herdr behaviour this release depends on, pinned as tests |
 | `e2e_test.go`, `scenarios_test.go` | MCP client harness, individual tools, multi-step scenarios including channel mode |
 | `missing_tests_test.go`, `process_test.go`, `screenshot_test.go` | Review-driven gap coverage, OS process inspection, renderer |
+| `oneshot_test.go`, `fish_hook_test.go`, `partb_unit_test.go` | The one-shot form and fish slots type the bare command; `start-and-watch` does too; `run-in-repl` prompt patterns lose trailing spaces |
+| `pane_pages_test.go`, `watch_window_test.go`, `overlimit_test.go` | `capture-pane` pages join back into the output; the 1000-line window on watches; output over the history limit and its lost-rows note |
+| `cross_backend_test.go`, `one_contract_test.go` | The same output gives the same result fields on tmux and herdr; no description, note or error names a multiplexer |
+| `borrow_test.go` | `list-panes` and `borrow` on both multiplexers; a borrowed pane survives duplicate healing and `close-pane` `"all"` |
+| `exit_history_test.go`, `history_exit_test.go` | History lookup units; exit codes from history in a borrowed pane, live (opt-in) |
+| `submit_confirm_test.go`, `stress_test.go` | `send-keys` confirmation past autosuggestions and transient prompts; parallel slots keep their own results; a busy slot types nothing |
 
 ## Troubleshooting
 
 ### execute-command returns exit code -1 with timedOut false
 
 The command finished, but its exit status could not be read; the result's second text
-says so. The pane's shell could not be identified and `--shell-type` names the wrong
-wrapper for it (`--shell-type=fish` for a fish pane, `bash` or `zsh` for any other), or
-something removed or overwrote the status file under `/tmp` while the command ran.
+says so. The causes differ by path:
+
+| Path | Cause |
+|---|---|
+| A pane the server did not start, such as a borrowed one | The shell's history held no finished record of the command within 1500 ms: the shell filters that command out, or stopped recording ([Limits](#limits)) |
+| Wrapper path | The pane's shell could not be identified and `--shell-type` names the wrong wrapper for it (`--shell-type=fish` for a fish pane, `bash` or `zsh` for any other), or something removed or overwrote the status file under `/tmp` while the command ran |
+
+### A call answers "the slot is busy with another call, and nothing was typed"
+
+Another call was still working in that slot when this one's wait ran out. Nothing was
+typed, so it is safe to send the same call again, or use another slot for work in
+parallel.
+
+### The output says "earlier lines: capture-pane offset=N"
+
+The output is longer than the 1000 lines a result holds. Read the rest with the offset the
+note names, and keep following each page's `earlierOffset`:
+
+```json
+{"tool": "capture-pane", "params": {"slot": 2, "offset": 1000}}
+```
+
+If the note says the start of the output is gone, the pane's history was too short to
+keep it ([Limits](#limits)). Raise the session's `history-limit`, or run the command in an
+isolated slot, which keeps 200000 lines.
 
 ### A tool says "slot N does not exist"
 
@@ -1117,16 +1346,23 @@ as `quote>`, finish or clear it before you resend.
 
 ### start-and-watch returns exitStatus "unknown"
 
-The server could not know the code. The command was typed into something other than the
-pane's shell at its prompt (ssh, a REPL, csh), or another command started in the slot
-during the watch, or the server restarted since the command started. The [limits
-table](#watch-results-and-exit-status) lists every case. Start the command again with
-`start-and-watch` from a shell prompt to get a code.
+The server could not know the code. The usual causes:
+
+- the command was typed into something other than the pane's shell at its prompt (ssh, a
+  REPL, csh);
+- the server did not start the pane, and its shell's history held no record;
+- another command started in the slot during the watch;
+- the server restarted since the command started.
+
+The [limits table](#watch-results-and-exit-status) lists every case. Start the command again with
+`start-and-watch` from a shell prompt in a slot the server opened to get a code.
 
 ### cd or export in start-and-watch did not stick
 
-`start-and-watch` runs its command in a subshell, so a directory or variable change ends
-with it. Change the slot's shell with `send-keys`:
+In a slot the server started, `cd` and `export` persist. They end with the command only on
+the wrapper path: a multi-line command, a shell other than zsh, bash or fish, or a pane
+the server did not start without history records. Change the slot's shell with
+`send-keys` there:
 
 ```json
 {"tool": "send-keys", "params": {"slot": 1, "keys": "cd services/api && source .venv/bin/activate", "enter": true}}

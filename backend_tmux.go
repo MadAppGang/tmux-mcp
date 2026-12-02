@@ -8,12 +8,14 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -118,6 +120,7 @@ const (
 	paneOptSlot    = "@mcp_slot" // "1", "2", … — the default helper is slot 1
 	ownerAgent     = "agent"
 	ownerAcquired  = "acquired" // the user opened the pane; an older server took it as a slot
+	ownerBorrowed  = "borrowed" // the user's pane, lent to this agent's session as a slot
 )
 
 // paneOptAgent names the agent a beside slot belongs to: the pane id of the
@@ -516,14 +519,59 @@ func (t *tmuxClient) ListPanes(ctx context.Context, windowID string) ([]Pane, er
 // colors controls whether ANSI escape sequences are preserved.
 func (t *tmuxClient) CapturePane(ctx context.Context, paneID string, lines int, colors bool) (string, error) {
 	socket, bareID := parseTarget(paneID)
-	args := []string{"capture-pane", "-t", bareID, "-p"}
 	if lines > 0 {
-		args = append(args, "-S", strconv.Itoa(-lines))
+		return t.captureLastLines(ctx, socket, bareID, lines, colors)
 	}
+	args := []string{"capture-pane", "-t", bareID, "-p"}
 	if colors {
 		args = append(args, "-e")
 	}
 	return t.runWithSocket(ctx, socket, args...)
+}
+
+// captureLastLines is the last n lines of the pane's text, wrapped rows
+// joined (-J) and blank rows at the bottom dropped. A read covers the whole
+// visible screen and rows of history above it, so the rows asked of lastLines
+// are taken as history rows, which only reads more.
+func (t *tmuxClient) captureLastLines(ctx context.Context, socket, bareID string, n int, colors bool) (string, error) {
+	out, err := t.runWithSocket(ctx, socket, "display-message", "-p", "-t", bareID, "#{history_size}")
+	if err != nil {
+		return "", err
+	}
+	history, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil {
+		return "", fmt.Errorf("%s: unreadable history size", multiplexerRefused)
+	}
+	return lastLines(n, func(rows int) (string, bool, error) {
+		args := []string{"capture-pane", "-t", bareID, "-p", "-J", "-S", strconv.Itoa(-rows)}
+		if colors {
+			args = append(args, "-e")
+		}
+		text, err := t.runWithSocket(ctx, socket, args...)
+		return text, rows >= history, err
+	})
+}
+
+// BottomLines is the pane's last bottomRowLimit rows, ending at the cursor
+// row, joined into lines. Rows below the cursor are left out: they are blank,
+// or a full-screen program's, and a shell's output ends at the cursor.
+func (t *tmuxClient) BottomLines(ctx context.Context, paneID string) (bottomRead, error) {
+	socket, bareID := parseTarget(paneID)
+	out, err := t.runWithSocket(ctx, socket, "display-message", "-p", "-t", bareID,
+		"#{cursor_y} #{history_size}")
+	if err != nil {
+		return bottomRead{}, err
+	}
+	var y, history int
+	if _, err := fmt.Sscanf(strings.TrimSpace(out), "%d %d", &y, &history); err != nil {
+		return bottomRead{}, fmt.Errorf("%s: unreadable cursor position", multiplexerRefused)
+	}
+	text, err := t.runWithSocket(ctx, socket, "capture-pane", "-t", bareID, "-p", "-J",
+		"-S", strconv.Itoa(y-(bottomRowLimit-1)), "-E", strconv.Itoa(y))
+	if err != nil {
+		return bottomRead{}, err
+	}
+	return bottomRead{Lines: paneLines(text), Rows: min(history+y+1, bottomRowLimit)}, nil
 }
 
 // markPaneOwned records that we created a pane, so that reuse and teardown can
@@ -692,7 +740,7 @@ func (t *tmuxClient) SplitPane(ctx context.Context, paneID, direction string, si
 		// which is exactly the split a version-sensitive flag produces.
 		length = strconv.Itoa(size) + "%"
 	}
-	cp, err := t.splitPaneLength(ctx, paneID, direction, length)
+	cp, err := t.splitPaneLength(ctx, paneID, direction, length, false)
 	if err != nil {
 		return nil, err
 	}
@@ -711,7 +759,9 @@ func (t *tmuxClient) SplitPane(ctx context.Context, paneID, direction string, si
 
 // splitPaneLength is SplitPane with the -l value given verbatim: "N%" for a
 // share of the anchor, "N" for a size in cells, "" for tmux's default.
-func (t *tmuxClient) splitPaneLength(ctx context.Context, paneID, direction, length string) (*CreatedPane, error) {
+//
+// spawn makes the split one of this server's panes, created by spawnPane.
+func (t *tmuxClient) splitPaneLength(ctx context.Context, paneID, direction, length string, spawn bool) (*CreatedPane, error) {
 	socket, bareID := parseTarget(paneID)
 	// -d leaves the source pane active. Without it every split moves the user's
 	// cursor into the pane the agent just made, interrupting whatever they were
@@ -723,7 +773,13 @@ func (t *tmuxClient) splitPaneLength(ctx context.Context, paneID, direction, len
 	if length != "" {
 		args = append(args, "-l", length)
 	}
-	out, err := t.runWithSocket(ctx, socket, args...)
+	var out string
+	var err error
+	if spawn {
+		out, err = t.spawnPane(ctx, socket, bareID, args)
+	} else {
+		out, err = t.runWithSocket(ctx, socket, args...)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -736,7 +792,7 @@ func (t *tmuxClient) splitPaneLength(ctx context.Context, paneID, direction, len
 		// → resolveHelperLocked → "could not open a pane for slot %d". It needs
 		// tmux to violate its own format to fire at all, which is exactly why it
 		// would never have been noticed leaking.
-		return nil, fmt.Errorf("unexpected tmux output: %q", scrubIDs(out))
+		return nil, fmt.Errorf("unexpected multiplexer output: %q", scrubIDs(out))
 	}
 	// No mark is written here. Each caller writes the ones it needs: SplitPane
 	// the owner, OpenBeside everything a beside slot carries before its claim.
@@ -749,6 +805,168 @@ func (t *tmuxClient) splitPaneLength(ctx context.Context, paneID, direction, len
 		PaneID:   prefix + parts[0],
 		WindowID: prefix + parts[1],
 	}, nil
+}
+
+// ---- Panes this server spawns ----
+
+// spawnPane runs create, a command that makes a pane, beside the pane anchor:
+// with the environment of spawnEnv as -e flags, and with the session's
+// history-limit raised to spawnHistoryLimit while the pane is made.
+//
+// The raise reaches the new pane only on a tmux that reads history-limit
+// when a pane is created. tmux 3.8 does not: there a pane follows its
+// session's history-limit for as long as it lives, so once the session's
+// value is put back, a pane in the user's session keeps that session's limit.
+// The isolated server is this server's own, and its global history-limit is
+// spawnHistoryLimit, so its panes keep that many rows on every version.
+//
+// The raise, the pane and the restore run as ONE command list: tmux runs a
+// list without another client's commands between its parts, so no other pane
+// is created under the raised value. A list stops at a command that fails, so
+// the value is put back again when the list fails.
+func (t *tmuxClient) spawnPane(ctx context.Context, socket, anchor string, create []string) (string, error) {
+	session, err := t.runWithSocket(ctx, socket, "display-message", "-p", "-t", anchor, "#{session_id}")
+	if err != nil {
+		return "", err
+	}
+	session = strings.TrimSpace(session)
+	create = append(create, envFlags(spawnEnv(ctx, t.launchFacts(ctx, socket, session)))...)
+	prev, err := t.runWithSocket(ctx, socket, "show-options", "-t", session, "-v", "history-limit")
+	if err != nil {
+		// The session's own value is unknown, so it is left alone.
+		return t.runWithSocket(ctx, socket, create...)
+	}
+	restore := []string{"set-option", "-u", "-t", session, "history-limit"}
+	if prev = strings.TrimSpace(prev); prev != "" {
+		restore = []string{"set-option", "-t", session, "history-limit", prev}
+	}
+	list := []string{"set-option", "-t", session, "history-limit", strconv.Itoa(spawnHistoryLimit), ";"}
+	list = append(append(append(list, create...), ";"), restore...)
+	out, err := t.runWithSocket(ctx, socket, list...)
+	if err != nil {
+		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), partialMarkUndoTimeout)
+		defer cancel()
+		_, _ = t.runWithSocket(restoreCtx, socket, restore...)
+	}
+	return out, err
+}
+
+// envFlags turns KEY=VALUE pairs into tmux -e flags.
+func envFlags(env []string) []string {
+	flags := make([]string, 0, 2*len(env))
+	for _, kv := range env {
+		flags = append(flags, "-e", kv)
+	}
+	return flags
+}
+
+// runShellCheck runs a shell to check a command without running it, with only
+// PATH and HOME in its environment. It lives here, with the multiplexer calls,
+// because the files that may start a process are kept to these few.
+func runShellCheck(ctx context.Context, shell string, args ...string) error {
+	cmd := exec.CommandContext(ctx, shell, args...)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME")}
+	return cmd.Run()
+}
+
+// historyToolsPresent reports whether the programs a shell history is read
+// with are on PATH: atuin, which writes the history, and sqlite3, which reads
+// its database.
+func historyToolsPresent() bool {
+	for _, name := range []string{"atuin", "sqlite3"} {
+		if _, err := exec.LookPath(name); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// queryHistoryDB runs one query against the history database at db and
+// returns its rows as sqlite3's JSON: an array of objects, or nothing for no
+// rows. A database the shell is writing to is waited on for up to a second.
+//
+// The database is always opened read-only. A database in WAL mode whose -wal
+// and -shm files are gone, as they are after the last writer closed it, cannot
+// be opened read-only as it is, because opening it would create them; it is
+// then opened as immutable, which takes no locks and reads the main file,
+// which holds every committed row at that moment. A writer that starts in
+// between makes the read stale or fail, and the caller reads again.
+//
+// It lives here, with the multiplexer calls, because the files that may start
+// a process are kept to these few.
+func queryHistoryDB(ctx context.Context, db, query string) ([]byte, error) {
+	run := func(target string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, "sqlite3", "-readonly", "-json", "-cmd", ".timeout 1000", target, query)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME")}
+		return cmd.Output()
+	}
+	immutable := "file:" + strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(db) + "?immutable=1"
+	_, walErr := os.Stat(db + "-wal")
+	_, shmErr := os.Stat(db + "-shm")
+	if walErr != nil || shmErr != nil {
+		return run(immutable)
+	}
+	out, err := run(db)
+	var exitErr *exec.ExitError
+	if err != nil && errors.As(err, &exitErr) && strings.Contains(string(exitErr.Stderr), "unable to open database file") {
+		return run(immutable)
+	}
+	return out, err
+}
+
+// tmuxBinPath is tmux's absolute path, the program the prompt hook runs for
+// its snapshot; "" when it cannot be found.
+func tmuxBinPath() string {
+	p, err := exec.LookPath("tmux")
+	if err != nil {
+		return ""
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return ""
+	}
+	return abs
+}
+
+// launchFacts reads what the server on socket will run in a new pane of
+// session: its default-shell, whether a default-command runs instead, and the
+// variables the pane would inherit, from the session's environment and then
+// the global one. With no server running yet, the server that starts takes
+// this process's environment, so that is what is read.
+func (t *tmuxClient) launchFacts(ctx context.Context, socket, session string) launchFacts {
+	f := launchFacts{mux: "tmux", muxBin: tmuxBinPath()}
+	shell, err := t.runWithSocket(ctx, socket, "show-options", "-gv", "default-shell")
+	if err != nil {
+		f.shellPath, f.original = os.Getenv("SHELL"), os.LookupEnv
+		return f
+	}
+	f.shellPath = strings.TrimSpace(shell)
+	if cmd, err := t.runWithSocket(ctx, socket, "show-options", "-gv", "default-command"); err != nil ||
+		strings.TrimSpace(cmd) != "" {
+		f.wrapped = true
+	}
+	f.original = func(name string) (string, bool) {
+		scopes := [][]string{{"-g"}}
+		if session != "" {
+			scopes = [][]string{{"-t", session}, {"-g"}}
+		}
+		for _, scope := range scopes {
+			args := append(append([]string{"show-environment"}, scope...), name)
+			out, err := t.runWithSocket(ctx, socket, args...)
+			if err != nil {
+				continue
+			}
+			out = strings.TrimSpace(out)
+			if strings.HasPrefix(out, "-") {
+				return "", false
+			}
+			if v, ok := strings.CutPrefix(out, name+"="); ok {
+				return v, true
+			}
+		}
+		return "", false
+	}
+	return f
 }
 
 // SendKeys sends keystrokes to a pane.
@@ -924,12 +1142,17 @@ const (
 	paneBeside   paneKind = "beside"   // split beside the agent, in the agent's window
 	paneWindow   paneKind = "window"   // a window (herdr: a tab) of its own
 	paneIsolated paneKind = "isolated" // in this server's namespace, in no window
+	paneBorrowed paneKind = "borrowed" // a pane of the user's, lent as a slot; never closed by us
 )
 
 // ownedKind reports whether a kind mark names a kind of visible slot this
 // binary implements. A record with any other value is a later version's, and
 // is left alone for the reason parseRegistryLine gives for an unknown owner.
-func ownedKind(k paneKind) bool { return k == paneBeside || k == paneWindow }
+func ownedKind(k paneKind) bool { return k == paneBeside || k == paneWindow || k == paneBorrowed }
+
+// sessionOwner reports whether an owner value can belong to an agent session:
+// a pane the session opened, or one the user lent it.
+func sessionOwner(owner string) bool { return owner == ownerAgent || owner == ownerBorrowed }
 
 // registryFormat is the tmux format string every registry reader uses. Keeping
 // it in one place is what makes the witness impossible to drop from one of
@@ -972,7 +1195,7 @@ func parseRegistryLine(line, prefix string) (paneRecord, bool) {
 	if paneID == "" || witness != paneID {
 		return paneRecord{}, false
 	}
-	if owner != ownerAgent && owner != ownerAcquired {
+	if owner != ownerAgent && owner != ownerAcquired && owner != ownerBorrowed {
 		return paneRecord{}, false
 	}
 	// A garbage or negative slot marker degrades to "unslotted agent pane"
@@ -1193,13 +1416,32 @@ func processIsRunning(pid int) bool {
 //
 // The pane id comes back prefixed, so one paneRef addresses either server and
 // parseTarget routes every later command to the right socket.
+//
+// The session is created in one command list that first starts the server if
+// none runs, raises its global history-limit to spawnHistoryLimit, and removes
+// from its global environment every variable isolatedDropped names, so the
+// pane inherits none of them, whoever started the server. Those names are
+// read from this process and from the server's global environment, since the
+// server may have been started by another process. The pane gets the
+// environment of spawnEnv as -e flags.
 func (t *tmuxClient) openIsolatedSession(ctx context.Context, session string) (string, error) {
-	out, err := t.runWithSocket(ctx, headlessSocket,
-		"new-session", "-d",
+	f := t.launchFacts(ctx, headlessSocket, "")
+	global := []string(nil)
+	if out, err := t.runWithSocket(ctx, headlessSocket, "show-environment", "-g"); err == nil {
+		global = strings.Split(out, "\n")
+	}
+	list := []string{"start-server", ";",
+		"set-option", "-g", "history-limit", strconv.Itoa(spawnHistoryLimit), ";"}
+	for _, name := range isolatedDroppedNames(os.Environ(), global) {
+		list = append(list, "set-environment", "-g", "-u", name, ";")
+	}
+	list = append(list, "new-session", "-d",
 		"-s", session,
 		"-x", strconv.Itoa(detachedWidth),
 		"-y", strconv.Itoa(detachedHeight),
 		"-P", "-F", "#{pane_id}")
+	list = append(list, envFlags(spawnEnv(ctx, f))...)
+	out, err := t.runWithSocket(ctx, headlessSocket, list...)
 	if err != nil {
 		return "", err
 	}
@@ -1364,7 +1606,7 @@ func (t *tmuxClient) GetPaneState(ctx context.Context, paneID string) (*PaneStat
 	// dead_status) would be stripped, yielding one field too few.
 	parts := strings.SplitN(out, "\t", 4)
 	if len(parts) != 4 {
-		return nil, fmt.Errorf("unexpected tmux output for pane state: %q", scrubIDs(out))
+		return nil, fmt.Errorf("unexpected multiplexer output for pane state: %q", scrubIDs(out))
 	}
 
 	tty := strings.TrimSpace(parts[0])
@@ -1516,6 +1758,11 @@ type execOutcome struct {
 	// ShellExited is set when the pane's shell exited with the command, as
 	// errexit makes it do on a failed pipeline. The pane is gone.
 	ShellExited bool
+	// Notes are sentences about the output that go out with it: where it
+	// starts, or that its end is approximate.
+	Notes []string
+	// Window is where the output sits in the pane, when that is known.
+	Window outputWindow
 }
 
 // Backend is the port. Policy calls only this; only this file implements it.
@@ -1620,7 +1867,26 @@ type Backend interface {
 	// ---- IO ----
 
 	SendKeys(ctx context.Context, p paneRef, keys string, literal, enter bool) error
+	// Capture with lines > 0 is the last lines lines of the pane's text,
+	// wrapped rows joined and blank rows at the bottom dropped; with lines <= 0
+	// it is the visible screen.
 	Capture(ctx context.Context, p paneRef, lines int, colors bool) (string, error)
+	// BottomLines is the pane's last bottomRowLimit rows, ending at the cursor
+	// row, joined into lines, with the number of rows read.
+	BottomLines(ctx context.Context, p paneRef) (bottomRead, error)
+	// ReadRows is rows rows of the pane ending offset rows above its last
+	// row, joined into lines; see rowPage.
+	ReadRows(ctx context.Context, p paneRef, offset, rows int) (rowPage, error)
+	// HistoryMark is the pane's history at this moment; see historyMark. A
+	// multiplexer that does not count the rows its history drops leaves
+	// Counted unset.
+	HistoryMark(ctx context.Context, p paneRef) (historyMark, error)
+	// Borrow marks a pane of the user's as a slot of session s, under owner
+	// ownerBorrowed and kind paneBorrowed. Nothing is typed into it.
+	Borrow(ctx context.Context, p paneRef, s agentSession, slot int) error
+	// PaneFacts is where the pane's process works and, when the multiplexer
+	// tracks it, the agent running there.
+	PaneFacts(ctx context.Context, p paneRef) (paneFacts, error)
 	Screen(ctx context.Context, p paneRef) (screen, error)
 
 	// Cursor is the row the pane's cursor is on, counted from the top of the
@@ -1800,7 +2066,7 @@ func (b *tmuxBackend) OpenBeside(ctx context.Context, place placement, s agentSe
 			}
 		}
 	}
-	cp, err := b.c.splitPaneLength(ctx, place.Anchor.target(), place.Axis.tmuxDirection(), length)
+	cp, err := b.c.splitPaneLength(ctx, place.Anchor.target(), place.Axis.tmuxDirection(), length, true)
 	if err != nil {
 		return paneRef{}, err
 	}
@@ -1843,14 +2109,14 @@ func (b *tmuxBackend) OpenWindow(ctx context.Context, s agentSession, title stri
 	if b.cwd != "" {
 		args = append(args, "-c", b.cwd)
 	}
-	out, err := b.c.runWithSocket(ctx, socket, args...)
+	out, err := b.c.spawnPane(ctx, socket, agentID, args)
 	if err != nil {
 		return paneRef{}, err
 	}
 	id := strings.TrimSpace(out)
 	if !strings.HasPrefix(id, "%") {
 		// Scrubbed for the reason splitPaneLength gives.
-		return paneRef{}, fmt.Errorf("unexpected tmux output: %q", scrubIDs(out))
+		return paneRef{}, fmt.Errorf("unexpected multiplexer output: %q", scrubIDs(out))
 	}
 	marks := paneMarks{owner: ownerAgent, session: s.mark(), kind: paneWindow}
 	if err := b.c.markPaneOwnedAs(ctx, socket, id, marks); err != nil {
@@ -1937,7 +2203,7 @@ func (b *tmuxBackend) AgentRecords(ctx context.Context, s agentSession) (map[pan
 	}
 	for _, line := range strings.Split(out, "\n") {
 		rec, ok := parseRegistryLine(line, "")
-		if !ok || rec.Owner != ownerAgent || rec.Session != mark || !ownedKind(rec.Kind) {
+		if !ok || !sessionOwner(rec.Owner) || rec.Session != mark || !ownedKind(rec.Kind) {
 			continue
 		}
 		reg[rec.Ref] = rec
@@ -2005,6 +2271,10 @@ func (b *tmuxBackend) SendKeys(ctx context.Context, p paneRef, keys string, lite
 
 func (b *tmuxBackend) Capture(ctx context.Context, p paneRef, lines int, colors bool) (string, error) {
 	return b.c.CapturePane(ctx, p.target(), lines, colors)
+}
+
+func (b *tmuxBackend) BottomLines(ctx context.Context, p paneRef) (bottomRead, error) {
+	return b.c.BottomLines(ctx, p.target())
 }
 
 func (b *tmuxBackend) Screen(ctx context.Context, p paneRef) (screen, error) {
@@ -2215,3 +2485,110 @@ func (b *tmuxBackend) arrange(ctx context.Context, agent paneRef, slots []paneRe
 // errWindowChanged is Arrange finding a different set of panes from the one
 // it was handed: something opened or closed a pane in between.
 var errWindowChanged = errors.New("the window changed while the grid was being applied")
+
+// ---- Pages of rows ----
+
+// ReadRows on tmux: the cursor row and the history size place the page,
+// capture-pane -J reads it, and a second capture of the two rows around the
+// page's top says whether they are one line.
+func (t *tmuxClient) ReadRows(ctx context.Context, paneID string, offset, rows int) (rowPage, error) {
+	socket, bareID := parseTarget(paneID)
+	out, err := t.runWithSocket(ctx, socket, "display-message", "-p", "-t", bareID,
+		"#{cursor_y} #{history_size} #{pane_width}")
+	if err != nil {
+		return rowPage{}, err
+	}
+	var y, history, width int
+	if _, err := fmt.Sscanf(strings.TrimSpace(out), "%d %d %d", &y, &history, &width); err != nil {
+		return rowPage{}, fmt.Errorf("%s: unreadable cursor position", multiplexerRefused)
+	}
+	page := rowPage{Total: history + y + 1}
+	if offset < 0 || offset >= page.Total || rows <= 0 {
+		return page, nil
+	}
+	end := y - offset
+	start := max(-history, end-rows+1)
+	text, err := t.runWithSocket(ctx, socket, "capture-pane", "-t", bareID, "-p", "-J",
+		"-S", strconv.Itoa(start), "-E", strconv.Itoa(end))
+	if err != nil {
+		return rowPage{}, err
+	}
+	page.Lines, page.Rows = paneLines(text), end-start+1
+	if start > -history {
+		// With -J, capture-pane ends every line it prints with a newline, so
+		// the row above the page and the page's first row come back with one
+		// newline when they are one line and two when they are not. The
+		// output is read raw: the trimmed one would lose the last newline.
+		full := append(socketArgs(socket), "capture-pane", "-t", bareID, "-p", "-J",
+			"-S", strconv.Itoa(start-1), "-E", strconv.Itoa(start))
+		probe, err := exec.CommandContext(ctx, "tmux", full...).Output()
+		if err != nil {
+			return rowPage{}, multiplexerError(err, "")
+		}
+		above, _, _ := strings.Cut(string(probe), "\n")
+		page.Partial = strings.Count(string(probe), "\n") == 1 || rowFilled(above, width)
+	}
+	return page, nil
+}
+
+// rowFilled reports whether a row's text reaches the pane's last column. A
+// line editor such as zsh's draws a typed line longer than the pane itself,
+// and the terminal does not mark those rows as wrapped, so capture-pane -J
+// does not join them; a row filled to the last column is taken to continue
+// on the next, as a terminal that wrapped it would show it.
+func rowFilled(row string, width int) bool {
+	return width > 0 && utf8.RuneCountInString(strings.TrimRight(row, " ")) >= width
+}
+
+func (b *tmuxBackend) ReadRows(ctx context.Context, p paneRef, offset, rows int) (rowPage, error) {
+	return b.c.ReadRows(ctx, p.target(), offset, rows)
+}
+
+func (b *tmuxBackend) HistoryMark(ctx context.Context, p paneRef) (historyMark, error) {
+	return b.c.HistoryMark(ctx, p.target())
+}
+
+// HistoryMark on tmux: the history size and cursor row give the rows held.
+// history_collected counts the rows dropped at the history limit and
+// history_generation changes when the history is cleared or reflowed; a tmux
+// without them expands them to nothing, and the count is then unknown.
+func (t *tmuxClient) HistoryMark(ctx context.Context, paneID string) (historyMark, error) {
+	socket, bareID := parseTarget(paneID)
+	out, err := t.runWithSocket(ctx, socket, "display-message", "-p", "-t", bareID,
+		"#{history_size} #{cursor_y} #{history_collected} #{history_generation}")
+	if err != nil {
+		return historyMark{}, err
+	}
+	f := strings.Fields(out)
+	if len(f) < 2 {
+		return historyMark{}, fmt.Errorf("%s: unreadable history size", multiplexerRefused)
+	}
+	h, errH := strconv.Atoi(f[0])
+	y, errY := strconv.Atoi(f[1])
+	if errH != nil || errY != nil {
+		return historyMark{}, fmt.Errorf("%s: unreadable history size", multiplexerRefused)
+	}
+	m := historyMark{Held: h + y + 1}
+	if len(f) == 4 {
+		if dropped, err := strconv.Atoi(f[2]); err == nil {
+			m.Dropped, m.Generation, m.Counted = dropped, f[3], true
+		}
+	}
+	return m, nil
+}
+
+func (b *tmuxBackend) Borrow(ctx context.Context, p paneRef, s agentSession, slot int) error {
+	socket, bareID := parseTarget(p.target())
+	return b.c.markPaneOwnedAs(ctx, socket, bareID,
+		paneMarks{owner: ownerBorrowed, session: s.mark(), kind: paneBorrowed, slot: slot})
+}
+
+// PaneFacts reads where the pane's process is working. tmux names no agent.
+func (b *tmuxBackend) PaneFacts(ctx context.Context, p paneRef) (paneFacts, error) {
+	socket, bareID := parseTarget(p.target())
+	out, err := b.c.runWithSocket(ctx, socket, "display-message", "-p", "-t", bareID, "#{pane_current_path}")
+	if err != nil {
+		return paneFacts{}, err
+	}
+	return paneFacts{Cwd: strings.TrimSpace(out)}, nil
+}

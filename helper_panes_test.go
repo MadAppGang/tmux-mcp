@@ -943,6 +943,8 @@ func TestOnlyPolicyCodeKnowsOurOwnPane(t *testing.T) {
 		"lookupSlot":          "the same, for the lookup close-pane and the reading tools perform",
 		"closePanes":          "teardown, which must not close the pane the request arrived through",
 		"listSlots":           "the registry read is scoped to the window this server's pane is in",
+		"listPanes":           "the window listed is the one this server's pane is in, and that pane is labelled self",
+		"borrowPane":          "the pane to lend must not be this server's own, which is refused by name",
 		"detectionEnv":        "startup detection, which reads the claim in order to verify it and addresses no pane",
 		"identifyAgentSession": "the agent session read once at startup; its pane is the stamp a beside slot " +
 			"carries, never a pane anything is typed into",

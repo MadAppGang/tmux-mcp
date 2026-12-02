@@ -17,12 +17,18 @@ import (
 // watchJSON is the part of a WatchResult these tests read. ExitCode is a raw
 // message so that null and 0 stay different answers.
 type watchJSON struct {
-	Slot       int             `json:"slot"`
-	Event      string          `json:"event"`
-	Detail     string          `json:"detail"`
-	Output     string          `json:"output"`
-	ExitStatus string          `json:"exitStatus"`
-	ExitCode   json.RawMessage `json:"exitCode"`
+	Slot          int             `json:"slot"`
+	Event         string          `json:"event"`
+	Detail        string          `json:"detail"`
+	Output        string          `json:"output"`
+	ExitStatus    string          `json:"exitStatus"`
+	ExitCode      json.RawMessage `json:"exitCode"`
+	TotalLines    *int            `json:"totalLines"`
+	HasEarlier    bool            `json:"hasEarlier"`
+	EarlierOffset *int            `json:"earlierOffset"`
+
+	// Notes are the texts that came after the JSON.
+	Notes []string `json:"-"`
 }
 
 // code is the exit code as text: "null", a number, or "absent".
@@ -45,7 +51,20 @@ func watch(t *testing.T, c *mcpClient, tool string, args map[string]any) watchJS
 	if err := json.Unmarshal([]byte(text), &out); err != nil {
 		t.Fatalf("decode %s result: %v\n%s", tool, err, text)
 	}
+	for _, c := range res.Content[1:] {
+		out.Notes = append(out.Notes, c.Text)
+	}
 	return out
+}
+
+// requireShellEnded asserts that a watch reported the tracked command exited
+// with code, and that the command ended the slot's shell and the slot with it.
+func requireShellEnded(t *testing.T, w watchJSON, code int) {
+	t.Helper()
+	requireExited(t, w, code)
+	if !containsString(w.Notes, shellExitedNote) {
+		t.Fatalf("the watch of a command that ended its shell carries notes %q, want %q", w.Notes, shellExitedNote)
+	}
 }
 
 // requireExited asserts that a watch reported the tracked command exited with
@@ -92,7 +111,9 @@ func runDirs(t *testing.T, c *mcpClient) []string {
 }
 
 // TestStartAndWatchExitCode runs a command that exits 0 and one that exits 3 in
-// every kind of slot, and reads the code back from start-and-watch.
+// every kind of slot, and reads the code back from start-and-watch. exit runs
+// in the slot's own shell, so it ends the slot, and the result says so; the
+// second command opens the slot again.
 func TestStartAndWatchExitCode(t *testing.T) {
 	kinds := []struct {
 		name string
@@ -108,7 +129,7 @@ func TestStartAndWatchExitCode(t *testing.T) {
 			for k, v := range base {
 				args[k] = v
 			}
-			requireExited(t, watch(t, c, "start-and-watch", args), code)
+			requireShellEnded(t, watch(t, c, "start-and-watch", args), code)
 		}
 	}
 	for _, kind := range kinds {
@@ -226,10 +247,15 @@ func TestWatchedCommandShapes(t *testing.T) {
 				t.Errorf("the output of a command with a background job has no line \"x\":\n%s", w.Output)
 			}
 
-			w = startW("cat <<'EOF'\nheredoc-body\nEOF")
+			// fish has no heredoc; a multi-line pipe stands in for it there.
+			multiLine := "cat <<'EOF'\nheredoc-body\nEOF"
+			if !sh.posix {
+				multiLine = "printf '%s\\n' heredoc-body |\ncat"
+			}
+			w = startW(multiLine)
 			requireExited(t, w, 0)
 			if !outputHasLine(w.Output, "heredoc-body") {
-				t.Errorf("the output of a heredoc has no line \"heredoc-body\":\n%s", w.Output)
+				t.Errorf("the output of %q has no line \"heredoc-body\":\n%s", multiLine, w.Output)
 			}
 
 			w = startW(`echo "don't"`)
@@ -253,10 +279,11 @@ func TestWatchedCommandKeepsTTY(t *testing.T) {
 }
 
 // TestStaleExitStatusNotReported: once input is sent after the tracked command
-// ended, its status no longer describes the slot.
+// ended, its status no longer describes the slot. The command ends the slot's
+// shell, and the input opens the slot again.
 func TestStaleExitStatusNotReported(t *testing.T) {
 	c, _ := agentPaneFixture(t)
-	requireExited(t, watch(t, c, "start-and-watch", map[string]any{"command": "exit 0", "timeout": 20}), 0)
+	requireShellEnded(t, watch(t, c, "start-and-watch", map[string]any{"command": "exit 0", "timeout": 20}), 0)
 
 	c.callToolJSON(t, "send-keys", map[string]any{"keys": "sleep 5", "enter": true}, &map[string]any{})
 	started := time.Now()
@@ -289,7 +316,8 @@ func TestUserTypedCommandAfterTrackedRun(t *testing.T) {
 }
 
 // TestWatchPaneAfterTimeoutKeepsExitCode: a watch that times out while the
-// command runs says so, and a later watch reads its code.
+// command runs says so, and a later watch reads its code, which the slot's
+// shell reported as the command's exit ended it.
 func TestWatchPaneAfterTimeoutKeepsExitCode(t *testing.T) {
 	c, _ := agentPaneFixture(t)
 	w := watch(t, c, "start-and-watch", map[string]any{"command": "sleep 2; exit 4", "timeout": 1})
@@ -297,7 +325,7 @@ func TestWatchPaneAfterTimeoutKeepsExitCode(t *testing.T) {
 		t.Fatalf("event %q, exitStatus %q, exitCode %s, want timeout, %q and null",
 			w.Event, w.ExitStatus, w.code(), "running")
 	}
-	requireExited(t, watch(t, c, "watch-pane", map[string]any{"timeout": 15, "triggers": "exit"}), 4)
+	requireShellEnded(t, watch(t, c, "watch-pane", map[string]any{"timeout": 15, "triggers": "exit"}), 4)
 }
 
 // TestTypedCommandExitUnknown: a command sent with send-keys has no status,
@@ -350,8 +378,14 @@ func TestReadinessPatternIgnoresEcho(t *testing.T) {
 }
 
 // TestWrapperFilesRemoved: a run directory goes when its record is replaced
-// and when its slot is closed.
+// and when its slot is closed. The slot runs a shell under a default-command,
+// which gets no prompt hook, so start-and-watch takes the wrapper there.
 func TestWrapperFilesRemoved(t *testing.T) {
+	bash, err := lookBash()
+	if err != nil {
+		t.Skip("bash is not installed")
+	}
+	useDefaultCommand(t, "exec "+bash+" --norc --noprofile")
 	c, _ := agentPaneFixture(t)
 	requireExited(t, watch(t, c, "start-and-watch", map[string]any{"command": "true", "timeout": 20}), 0)
 	first := runDirs(t, c)

@@ -98,8 +98,10 @@ func main() {
 	sl.shell = *shellType
 
 	// The run directories of start-and-watch commands whose server is gone are
-	// removed now; this server's own go when it shuts down.
+	// removed now; this server's own go when it shuts down. Slot dirs of the
+	// shell integration are kept the same way.
 	sweepRunDirs()
+	sl.integ.sweepSlotDirs()
 
 	// Resource capabilities are NOT advertised: this server registers no
 	// resources. The two it used to serve were tmux://sessions and the
@@ -137,6 +139,7 @@ func main() {
 
 	err := server.ServeStdio(s)
 	sl.runs.dropAll()
+	sl.integ.removeAll()
 	if err != nil {
 		log.Fatalf("server error: %v", err)
 	}

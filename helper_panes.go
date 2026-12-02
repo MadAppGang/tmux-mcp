@@ -53,20 +53,31 @@ import (
 //
 // session is the agent session every visible slot this server opens belongs
 // to, read once, here, and never again. See agentSession.
+//
+// integ is the shell integration of the panes this server spawns, and locks
+// runs one command at a time in each pane. See shell_integration.go.
 type slots struct {
 	b       Backend
 	shell   string
 	cwd     string
 	session agentSession
 	slotMu  sync.Mutex
+	integ   *integration
+	locks   *paneLocks
+	refs    *paneRefs
 
 	// runs is the record of the command start-and-watch last started in each
 	// slot. It has its own lock; see runTracker.
 	runs *runTracker
+
+	// history reads exit codes from the shell history database of shells the
+	// server did not start. See exit_history.go.
+	history *shellHistory
 }
 
 func newSlots(b Backend) *slots {
-	s := &slots{b: b, shell: "bash", session: identifyAgentSession(context.Background(), b), runs: newRunTracker()}
+	s := &slots{b: b, shell: "bash", session: identifyAgentSession(context.Background(), b), runs: newRunTracker(),
+		integ: newIntegration(), locks: newPaneLocks(), refs: newPaneRefs(), history: newShellHistory()}
 	if wd, err := os.Getwd(); err == nil {
 		s.cwd = wd
 	}
@@ -612,7 +623,9 @@ func (s *slots) resolveHelperLocked(
 	// reason createIsolatedLocked gives, and reports the failure: a pane that
 	// answers to no slot is not what the caller asked for.
 	place := s.placementForSlot(ctx, here, slot, self)
-	pane, err := s.b.OpenBeside(ctx, place, s.sessionIn(self))
+	pane, err := s.spawning(ctx, func(ctx context.Context) (paneRef, error) {
+		return s.b.OpenBeside(ctx, place, s.sessionIn(self))
+	})
 	if err != nil {
 		return paneTarget{}, fmt.Errorf("could not open a pane for slot %d: %w", slot, err)
 	}
@@ -644,7 +657,9 @@ func (s *slots) resolveHelperLocked(
 func (s *slots) createWindowLocked(
 	ctx context.Context, slot int, self paneRef, onOpen openHook,
 ) (paneTarget, error) {
-	pane, err := s.b.OpenWindow(ctx, s.sessionIn(self), windowTitle(slot, ""))
+	pane, err := s.spawning(ctx, func(ctx context.Context) (paneRef, error) {
+		return s.b.OpenWindow(ctx, s.sessionIn(self), windowTitle(slot, ""))
+	})
 	if err != nil {
 		return paneTarget{}, fmt.Errorf("could not open a window for slot %d: %w", slot, err)
 	}
@@ -685,7 +700,26 @@ func (s *slots) handOut(
 func (s *slots) closeUnused(ctx context.Context, pane paneRef) {
 	undoCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), partialMarkUndoTimeout)
 	defer cancel()
-	_ = s.b.Close(undoCtx, pane)
+	if s.b.Close(undoCtx, pane) == nil {
+		s.forgetPane(pane)
+	}
+}
+
+// spawning runs open with a fresh slot dir on its context, so the backend can
+// give the new pane its shell integration, and binds the pane it returns to
+// that dir. A failed open leaves no dir behind.
+func (s *slots) spawning(ctx context.Context, open func(context.Context) (paneRef, error)) (paneRef, error) {
+	spawnCtx, req := s.integ.prepareSpawn(ctx)
+	pane, err := open(spawnCtx)
+	s.integ.finishSpawn(req, pane, err)
+	return pane, err
+}
+
+// forgetPane drops what this server kept for a pane it has closed: its slot
+// dir and its command lock.
+func (s *slots) forgetPane(pane paneRef) {
+	s.integ.release(pane)
+	s.locks.forget(pane)
 }
 
 // unslotReclaimed gives a reclaimed pane whose reset failed back its unslotted
@@ -754,7 +788,7 @@ func slotOccupied(reg map[paneRef]paneRecord, slot int) bool {
 // so whatever the caller does next sends into a shell that may still be sourcing
 // its rc files — the failure that wait exists to prevent.
 func (s *slots) createIsolatedLocked(ctx context.Context, slot int, self paneRef) (paneTarget, error) {
-	pane, err := s.b.OpenIsolated(ctx)
+	pane, err := s.spawning(ctx, s.b.OpenIsolated)
 	if err != nil {
 		return paneTarget{}, fmt.Errorf("could not open a pane for slot %d: %w", slot, err)
 	}
@@ -889,11 +923,17 @@ func (s *slots) slotCandidateLocked(
 // prevent.
 func (s *slots) retireDuplicateLocked(ctx context.Context, rec paneRecord, isolated bool) {
 	if isolated {
-		_ = s.b.Close(ctx, rec.Ref)
+		if s.b.Close(ctx, rec.Ref) == nil {
+			s.forgetPane(rec.Ref)
+		}
 		return
 	}
 	if rec.Owner == ownerAcquired {
 		_ = s.releaseAcquiredLocked(ctx, rec)
+		return
+	}
+	if rec.Owner == ownerBorrowed {
+		_ = s.releaseBorrowedLocked(ctx, rec)
 		return
 	}
 	_ = s.b.SetSlot(ctx, rec.Ref, 0)
@@ -1315,9 +1355,15 @@ func (s *slots) closeHelperLocked(ctx context.Context, rec paneRecord, self pane
 		if err := s.b.Close(ctx, rec.Ref); err != nil {
 			return actionError, err
 		}
+		s.forgetPane(rec.Ref)
 		return actionKilled, nil
 	case ownerAcquired:
 		if err := s.releaseAcquiredLocked(ctx, rec); err != nil {
+			return actionError, err
+		}
+		return actionReleased, nil
+	case ownerBorrowed:
+		if err := s.releaseBorrowedLocked(ctx, rec); err != nil {
 			return actionError, err
 		}
 		return actionReleased, nil
@@ -1363,6 +1409,17 @@ func (s *slots) releaseAcquiredLocked(ctx context.Context, rec paneRecord) error
 		return err
 	}
 	_ = s.b.SetTitle(ctx, rec.Ref, "")
+	return nil
+}
+
+// releaseBorrowedLocked gives a lent pane back to the user: its marks go, its
+// title (the user's own) stays, and nothing is typed into it. Whatever runs there
+// keeps running: a lent pane is never interrupted, killed or swept.
+func (s *slots) releaseBorrowedLocked(ctx context.Context, rec paneRecord) error {
+	if err := s.b.ClearMarks(ctx, rec.Ref); err != nil {
+		return err
+	}
+	s.forgetPane(rec.Ref)
 	return nil
 }
 
@@ -1665,8 +1722,9 @@ func (s *slots) sessionPanesLocked(
 // killed, ownerAcquired is released — does not leak into a listing, where the
 // only thing a caller needs to know is where the pane came from.
 const (
-	originCreated = "created"
-	originAdopted = "adopted" // an ownerAcquired record, left by an older server
+	originCreated  = "created"
+	originAdopted  = "adopted"  // an ownerAcquired record, left by an older server
+	originBorrowed = "borrowed" // a pane of the user's, lent with open-pane borrow
 )
 
 // listSlots answers list-slots, and takes slotMu because reading the registry
@@ -1788,8 +1846,11 @@ func (s *slots) listingFor(ctx context.Context, rec paneRecord, isolated bool) s
 		Slot: rec.Slot, Isolated: isolated, Window: !isolated && rec.Kind == paneWindow,
 		Origin: originCreated, IsAlive: !rec.Dead,
 	}
-	if rec.Owner == ownerAcquired {
+	switch rec.Owner {
+	case ownerAcquired:
 		entry.Origin = originAdopted
+	case ownerBorrowed:
+		entry.Origin = originBorrowed
 	}
 	if state, err := s.b.Foreground(ctx, rec.Ref); err == nil && state != nil {
 		entry.ForegroundCmd = state.ForegroundCmd
@@ -2132,6 +2193,18 @@ func (s *slots) atLineEditor(ctx context.Context, pane paneRef) bool {
 // checked as text. It is not text: it is an action for whatever reads the tty,
 // and the state it leaves the shell in says nothing about whether it arrived.
 func (s *slots) sendValidated(ctx context.Context, pane paneRef, text string, literal, enter bool) (string, error) {
+	return s.sendValidatedOr(ctx, pane, text, literal, enter, nil)
+}
+
+// sendValidatedOr is sendValidated with one more piece of evidence that the
+// line was accepted: accepted, when not nil, is asked on every poll after
+// Enter. A caller that has a record only the accepted line can produce, such
+// as a prompt hook's status, passes it; a command that finishes before the
+// first poll and scrolls the typed line off the screen leaves nothing else to
+// see.
+func (s *slots) sendValidatedOr(
+	ctx context.Context, pane paneRef, text string, literal, enter bool, accepted func() bool,
+) (string, error) {
 	editing, atRest := false, false
 	if literal {
 		editing, atRest = s.shellAtRest(ctx, pane)
@@ -2166,7 +2239,7 @@ func (s *slots) sendValidated(ctx context.Context, pane paneRef, text string, li
 	if err := s.b.SendKeys(ctx, pane, "Enter", false, false); err != nil {
 		return "", err
 	}
-	if s.awaitSubmitted(ctx, pane, before, haveBefore) {
+	if s.awaitSubmitted(ctx, pane, text, before, haveBefore, accepted) {
 		return submitConfirmed, nil
 	}
 	return submitUnconfirmed, nil
@@ -2205,6 +2278,26 @@ func (s *slots) shellAtRest(ctx context.Context, pane paneRef) (editing, atRest 
 type screenView struct {
 	rows []string
 	row  int
+	// guessed is set when the backend reports no cursor and row is the last
+	// row with anything on it.
+	guessed bool
+}
+
+// typedRow is the row standing for the cursor while typed is on the input
+// row. With a known cursor it is the cursor's row. With a guessed one it is
+// the lowest row, from the guess upwards, that holds the end of typed: what a
+// line editor draws after the text, a suggestion, can wrap onto rows below
+// it. With no such row the guess stands.
+func (v screenView) typedRow(typed string) int {
+	if !v.guessed {
+		return v.row
+	}
+	for i := v.row; i >= 0 && i < len(v.rows); i-- {
+		if newAcceptedRow(v.rows[i], typed).found {
+			return i
+		}
+	}
+	return v.row
 }
 
 // line is the text of the cursor's row; a row below the last printed one is
@@ -2216,15 +2309,68 @@ func (v screenView) line() string {
 	return ""
 }
 
-// above counts the rows above the cursor's row whose text is line.
-func (v screenView) above(line string) int {
+// above counts the rows above the cursor's row that hold the input row as
+// the shell leaves it once the line is accepted; see acceptedRow.
+func (v screenView) above(input acceptedRow) int {
 	n := 0
 	for i := 0; i < v.row && i < len(v.rows); i++ {
-		if v.rows[i] == line {
+		if input.matches(v.rows[i]) {
 			n++
 		}
 	}
 	return n
+}
+
+// acceptedRow is the input row read just before Enter, and what that row may
+// become once the shell accepts the line.
+//
+// A line editor can draw more on the input row than was typed and take it
+// away on Enter: a suggestion after the text (zsh-autosuggestions), or a
+// right prompt under transient_rprompt. The typed text stays, and so does
+// everything before it, so the accepted row is the input row cut somewhere at
+// or after the end of the typed text.
+type acceptedRow struct {
+	row string
+	// end is where the typed text ends in row, in bytes; len(row) when it
+	// cannot be found, which leaves only the whole row as a match.
+	end int
+	// found is set when the end of the typed text was found in row.
+	found bool
+}
+
+// minWrappedTail is the fewest bytes of the typed text a wrapped input row
+// must start with to be taken as holding its end. Fewer could be any row
+// that happens to start with the same characters.
+const minWrappedTail = 4
+
+// newAcceptedRow finds where typed ends on the input row. Only the last line
+// of typed can be on that row. When that line wrapped, the row starts with
+// its end, so the longest end of it that the row starts with is taken.
+func newAcceptedRow(row, typed string) acceptedRow {
+	a := acceptedRow{row: row, end: len(row)}
+	if i := strings.LastIndexAny(typed, "\r\n"); i >= 0 {
+		typed = typed[i+1:]
+	}
+	typed = strings.TrimRight(typed, " \t")
+	if typed == "" {
+		return a
+	}
+	if i := strings.Index(row, typed); i >= 0 {
+		a.end, a.found = i+len(typed), true
+		return a
+	}
+	for k := len(typed) - 1; k >= min(minWrappedTail, len(typed)) && k > 0; k-- {
+		if strings.HasPrefix(row, typed[len(typed)-k:]) {
+			a.end, a.found = k, true
+			return a
+		}
+	}
+	return a
+}
+
+// matches reports whether a row can be the input row after Enter.
+func (a acceptedRow) matches(r string) bool {
+	return r != "" && len(r) >= a.end && strings.HasPrefix(a.row, r)
 }
 
 // cursorView reads the visible screen and the cursor's row. On a backend that
@@ -2244,7 +2390,7 @@ func (s *slots) cursorView(ctx context.Context, pane paneRef) (screenView, bool)
 		v.rows[i] = strings.TrimRight(r, " \t")
 	}
 	if !known {
-		v.row = -1
+		v.row, v.guessed = -1, true
 		for i := len(v.rows) - 1; i >= 0; i-- {
 			if v.rows[i] != "" {
 				v.row = i
@@ -2259,15 +2405,17 @@ func (s *slots) cursorView(ctx context.Context, pane paneRef) (screenView, bool)
 }
 
 // awaitSubmitted polls after Enter, every submitPollInterval for up to
-// submitEvidenceTimeout, for evidence that the shell accepted the line. Either
-// of two things is evidence:
+// submitEvidenceTimeout, for evidence that the shell accepted the line. Any
+// of three things is evidence: accepted answering true, when the caller
+// passes it, or either of these:
 //
 //	(a) the foreground left the shell at any sample: the line started a
 //	    program, or the shell itself exited;
 //	(b) the line the cursor was on before Enter is now on a row above the
 //	    cursor's row, more often than it was before Enter, the cursor's row is
 //	    not a continuation prompt, and, when the probe answers, nothing typed
-//	    is left unread on the tty.
+//	    is left unread on the tty. The line may have lost what the editor drew
+//	    after the typed text (see acceptedRow), but never the text itself.
 //
 // (b) holds on a fresh pane, where the cursor moves down below the line, and
 // on a full one, where Enter scrolls the screen: the cursor stays on the last
@@ -2285,14 +2433,27 @@ func (s *slots) cursorView(ctx context.Context, pane paneRef) (screenView, bool)
 //   - Output that pushes the line up without the shell accepting it — a
 //     background job printing just after Enter — reads as accepted. That is
 //     the one case where (b) errs, and it errs towards confirmed.
-func (s *slots) awaitSubmitted(ctx context.Context, pane paneRef, before screenView, haveBefore bool) bool {
+func (s *slots) awaitSubmitted(
+	ctx context.Context, pane paneRef, typed string, before screenView, haveBefore bool, accepted func() bool,
+) bool {
+	// When the guessed cursor row was below the typed text, a view whose last
+	// row is still that row is the screen from before Enter: its rows above
+	// hold the input row and say nothing yet.
+	stale := ""
+	if row := before.typedRow(typed); row != before.row {
+		stale, before.row = before.line(), row
+	}
 	lineBefore := before.line()
 	useScreen := haveBefore && lineBefore != ""
-	copiesBefore := before.above(lineBefore)
+	input := newAcceptedRow(lineBefore, typed)
+	copiesBefore := before.above(input)
 	deadline := time.Now().Add(submitEvidenceTimeout)
 	for {
 		if !sleepCtx(ctx, submitPollInterval) {
 			return false
+		}
+		if accepted != nil && accepted() {
+			return true
 		}
 		state, err := s.b.Foreground(ctx, pane)
 		if shellGone(state, err) || (err == nil && !paneIsIdleShell(state)) {
@@ -2300,7 +2461,7 @@ func (s *slots) awaitSubmitted(ctx context.Context, pane paneRef, before screenV
 		}
 		if useScreen && err == nil && (!state.InputKnown || state.PendingInput == 0) {
 			if v, ok := s.cursorView(ctx, pane); ok && !continuationPrompt.MatchString(v.line()) &&
-				v.above(lineBefore) > copiesBefore {
+				!(stale != "" && v.guessed && v.line() == stale) && v.above(input) > copiesBefore {
 				return true
 			}
 		}
@@ -2352,6 +2513,21 @@ const (
 
 // execInPane runs one shell command in a pane and waits for it to finish.
 //
+// One command runs in a pane at a time. A call that finds another running
+// waits for it, and when its own time runs out first it fails with
+// errSlotBusy, having typed nothing. execute-command takes the lock and checks
+// for an earlier command of this server's still running (errSlotRunning)
+// itself, before it renames a window slot, and then calls execLocked.
+//
+// A program other than a shell in front, such as ssh or a REPL the user or
+// the agent started, gets the command typed as it is, as its input
+// (execBare); no wrapper is ever typed into a program that is not a shell.
+//
+// A pane spawned with the prompt hook, whose shell is at its line editor, gets
+// the command typed as it is, and the hook reports its end (execHooked).
+// Everything else goes to execWithoutHook, which today is the wrapper this
+// comment describes from here on.
+//
 // The command is wrapped so that it marks its own start, tees its output to a
 // file and writes its exit status to another (see wrapCommand), and completion
 // is the exit file appearing. Polling a file is the one completion signal that
@@ -2360,8 +2536,7 @@ const (
 // When the pane's own shell is in the foreground, the command line is not typed
 // until that shell is reading (waitForShellReady): a shell still busy with
 // something of its own would queue the line, and an rc can throw it away. When
-// another program owns the tty, the line is for that program, and it is sent as
-// it always has been.
+// another shell started from it owns the tty, the line is for that shell.
 //
 // # A command that did not start is reported, never typed again
 //
@@ -2381,20 +2556,142 @@ const (
 //
 // A context that ends first returns timedOut with whatever output exists.
 func (s *slots) execInPane(ctx context.Context, pane paneRef, command string) (*execOutcome, error) {
-	id := uuid.New().String()
-	base := filepath.Join("/tmp", "tmux-mcp-"+id)
-	startFile, outFile, exitFile := base+".start", base+".out", base+".exit"
-	statusFile := exitFile + ".tmp"
-	defer os.Remove(startFile)
-	defer os.Remove(outFile)
-	defer os.Remove(statusFile)
-	defer os.Remove(exitFile)
+	unlock, err := s.locks.lock(ctx, pane)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return s.execLocked(ctx, pane, command)
+}
 
+// execLocked is execInPane for a caller that holds the pane's lock.
+func (s *slots) execLocked(ctx context.Context, pane paneRef, command string) (*execOutcome, error) {
+	if s.programInFront(ctx, pane) {
+		return s.execBare(ctx, pane, command)
+	}
 	if s.shellOwnsTTY(ctx, pane) {
 		if err := s.waitForShellReady(ctx, pane, shellReadyTimeout); err != nil {
 			return nil, err
 		}
 	}
+	if hs, pid, ok := s.hookable(ctx, pane, command); ok {
+		return s.execHooked(ctx, pane, hs, pid, command)
+	}
+	if key, ok := s.recordable(ctx, pane, command); ok {
+		return s.execRecorded(ctx, pane, key, command)
+	}
+	return s.execWithoutHook(ctx, pane, command)
+}
+
+// programSettle is how long the screen of a program typed into must stay
+// unchanged for execBare to take its answer as complete.
+const programSettle = 500 * time.Millisecond
+
+// programTypedNote rides beside the result of a command typed into a program
+// other than the slot's shell.
+const programTypedNote = "the command was typed into the program running in the slot, not into its shell, " +
+	"so there is no exit code; the output is what the slot printed until it stopped changing"
+
+// execBare types a command as it is into the program in front of the pane's
+// shell, such as ssh or a REPL, as that program's input. Nothing reports its
+// end, so the output is what the pane printed after it until the screen
+// stops changing for programSettle, or the program ends, or the call's time
+// runs out. There is no exit code.
+func (s *slots) execBare(ctx context.Context, pane paneRef, command string) (*execOutcome, error) {
+	before, err := s.b.BottomLines(ctx, pane)
+	if err != nil {
+		return nil, fmt.Errorf("read the pane: %w", err)
+	}
+	if _, err := s.sendValidated(ctx, pane, command, true, true); err != nil {
+		return nil, fmt.Errorf("send command: %w", err)
+	}
+	last, changed := "", time.Now()
+	for {
+		if !sleepCtx(ctx, execPollInterval) {
+			return s.bareOutcome(ctx, pane, before.Lines, command, true), nil
+		}
+		state, err := s.b.Foreground(ctx, pane)
+		if shellGone(state, err) {
+			return &execOutcome{ExitCode: -1, ShellExited: true, Notes: []string{programTypedNote}}, nil
+		}
+		now, err := s.b.BottomLines(ctx, pane)
+		if err != nil {
+			continue
+		}
+		if text := strings.Join(now.Lines, "\n"); text != last {
+			last, changed = text, time.Now()
+			continue
+		}
+		if time.Since(changed) >= programSettle || !s.programInFront(ctx, pane) {
+			return s.bareOutcome(ctx, pane, before.Lines, command, false), nil
+		}
+	}
+}
+
+// bareOutcome is execBare's result: the lines the pane printed after before,
+// without the program's echo of the command.
+func (s *slots) bareOutcome(ctx context.Context, pane paneRef, before []string, command string, timedOut bool) *execOutcome {
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hookedReadTimeout)
+	defer cancel()
+	outcome := &execOutcome{ExitCode: -1, TimedOut: timedOut, Notes: []string{programTypedNote}}
+	now, err := s.b.BottomLines(readCtx, pane)
+	if err != nil {
+		return outcome
+	}
+	cut := exactCut(readCtx, s.b, pane, cutSince(before, now), 0, before, "")
+	// The terminal echoes the typed line once; a program such as cat may print
+	// the same text back, and that copy is its output.
+	if !cut.Earlier && len(cut.Lines) > 0 && strings.HasSuffix(cut.Lines[0], strings.TrimSpace(command)) {
+		cut.Lines = cut.Lines[1:]
+	}
+	outcome.Output, outcome.Window = cut.text(), cut.window()
+	outcome.Notes = append(cut.notes(), programTypedNote)
+	return outcome
+}
+
+// execWithoutHook runs a command in a pane whose shell has no prompt hook and
+// keeps no history the server can read, or that neither can take as it is: a
+// command that spans lines, does not parse, or meets a shell that is not at
+// its line editor. It is the one place that decides what runs there, which is
+// the wrapper.
+func (s *slots) execWithoutHook(ctx context.Context, pane paneRef, command string) (*execOutcome, error) {
+	return s.execWrapped(ctx, pane, command)
+}
+
+// execWrapped runs a command wrapped so that it marks its own start, tees its
+// output to a file and writes its exit status to another. The pane is already
+// ready for it; see execInPane.
+func (s *slots) execWrapped(ctx context.Context, pane paneRef, command string) (*execOutcome, error) {
+	id := uuid.New().String()
+	base := filepath.Join("/tmp", "tmux-mcp-"+id)
+	startFile, outFile, exitFile := base+".start", base+".out", base+".exit"
+	statusFile := exitFile + ".tmp"
+	removeFiles := func() {
+		for _, f := range []string{startFile, outFile, statusFile, exitFile} {
+			os.Remove(f)
+		}
+	}
+	// A command still running when the call returns keeps its files: its
+	// exit file says when it ends, and a later call into the pane waits for
+	// that rather than typing into it.
+	keep := false
+	defer func() {
+		if !keep {
+			removeFiles()
+		}
+	}()
+	timedOut := func() *execOutcome {
+		keep = true
+		s.locks.leftRunning(pane, func() bool {
+			if _, st := readExitFile(exitFile); st == exitPending {
+				return true
+			}
+			removeFiles()
+			return false
+		})
+		return timedOutOutcome(outFile)
+	}
+
 	shell := wrapperShell(s.paneShell(ctx, pane), s.shell)
 	wrapped := wrapCommand(shell, command, startFile, outFile, statusFile, exitFile)
 	// An unconfirmed submit is not an error here: the start marker below is
@@ -2409,7 +2706,7 @@ func (s *slots) execInPane(ctx context.Context, pane paneRef, command string) (*
 		// The deadline comes first, so nothing below can hold the call past
 		// it.
 		if ctx.Err() != nil {
-			return timedOutOutcome(outFile), nil
+			return timedOut(), nil
 		}
 		switch code, state := readExitFile(exitFile); state {
 		case exitWritten:
@@ -2445,7 +2742,7 @@ func (s *slots) execInPane(ctx context.Context, pane paneRef, command string) (*
 			return nil, errNotStarted
 		}
 		if !sleepCtx(ctx, execPollInterval) {
-			return timedOutOutcome(outFile), nil
+			return timedOut(), nil
 		}
 	}
 }

@@ -60,13 +60,37 @@ type trackedRun struct {
 	dir     string
 	started time.Time
 	gen     uint64
+
+	// hook and token are set for a command typed as it is into a slot whose
+	// prompt hook reports it; dir is then empty.
+	hook  *hookSlot
+	token string
+
+	// recorded is set for a command typed as it is into a shell whose history
+	// reports it; dir is then empty.
+	recorded *recordedRun
 }
 
 // statusPath is the file the script moves the command's status into.
 func (r *trackedRun) statusPath() string { return filepath.Join(r.dir, "status") }
 
-// status reads the status file.
-func (r *trackedRun) status() (int, exitRead) { return readExitFile(r.statusPath()) }
+// status reads the command's status: from the prompt hook for a hooked run,
+// from the shell's history for a recorded one, from the status file otherwise.
+func (r *trackedRun) status() (int, exitRead) {
+	if r.recorded != nil {
+		return r.recorded.status()
+	}
+	if r.hook != nil {
+		switch code, st := r.hook.readDone(r.token); st {
+		case doneWritten, doneExited:
+			return code, exitWritten
+		case doneUnreadable:
+			return 0, exitUnreadable
+		}
+		return 0, exitPending
+	}
+	return readExitFile(r.statusPath())
+}
 
 // runTracker holds the record of each slot, keyed by slot number. A slot number
 // survives a pane being renamed or moved, which a pane handle does not. Its
@@ -88,9 +112,24 @@ func (t *runTracker) current(slot int) *trackedRun {
 
 // install makes dir the slot's record, dropping the one it replaces.
 func (t *runTracker) install(slot int, dir string) *trackedRun {
+	return t.installRun(slot, &trackedRun{dir: dir})
+}
+
+// installHooked makes a hooked command the slot's record.
+func (t *runTracker) installHooked(slot int, hs *hookSlot, token string) *trackedRun {
+	return t.installRun(slot, &trackedRun{hook: hs, token: token})
+}
+
+// installRecorded makes a command the shell's history reports the slot's
+// record.
+func (t *runTracker) installRecorded(slot int, rec *recordedRun) *trackedRun {
+	return t.installRun(slot, &trackedRun{recorded: rec})
+}
+
+func (t *runTracker) installRun(slot int, r *trackedRun) *trackedRun {
 	t.mu.Lock()
 	t.gen++
-	r := &trackedRun{dir: dir, started: time.Now(), gen: t.gen}
+	r.started, r.gen = time.Now(), t.gen
 	old := t.runs[slot]
 	t.runs[slot] = r
 	t.mu.Unlock()
@@ -139,14 +178,15 @@ func (t *runTracker) noteInput(slot int) {
 	if r == nil {
 		return
 	}
-	if _, err := os.Stat(r.statusPath()); err == nil {
+	if _, st := r.status(); st != exitPending {
 		t.dropIf(slot, r)
 	}
 }
 
-// removeRun deletes a record's directory. A nil record has none.
+// removeRun deletes a record's directory. A nil record, and a hooked one,
+// have none.
 func removeRun(r *trackedRun) {
-	if r != nil {
+	if r != nil && r.dir != "" {
 		_ = os.RemoveAll(r.dir)
 	}
 }
@@ -333,12 +373,63 @@ func shellInForeground(state *PaneState) bool {
 
 // trackedExit is the exit trigger's half for the tracked command: the record is
 // unchanged, its status holds a number, and the shell is the foreground again.
-func (w *runWatch) trackedExit(state *PaneState) (int, bool) {
+// A recorded command has ended too, with known false, once its shell is back
+// at its prompt and its status cannot be read, or its shell's history holds no
+// row for it at all.
+func (w *runWatch) trackedExit(state *PaneState) (code int, known, ended bool) {
 	if !w.unchanged() || !shellInForeground(state) {
-		return 0, false
+		return 0, false, false
 	}
 	code, st := w.snap.status()
-	return code, st == exitWritten
+	if st == exitWritten {
+		return code, true, true
+	}
+	if rec := w.snap.recorded; rec != nil {
+		back := backAtPrompt(state)
+		if rec.unrecorded(back) || (st == exitUnreadable && back) {
+			return 0, false, true
+		}
+	}
+	return 0, false, false
+}
+
+// shellExitStatus is the status a hooked command left when it ended the
+// slot's shell, as exit does: the shell's exit hook wrote it before the shell
+// went, and the pane may already be gone.
+func (w *runWatch) shellExitStatus() (int, bool) {
+	if !w.unchanged() || w.snap.hook == nil {
+		return 0, false
+	}
+	code, st := w.snap.hook.readDone(w.snap.token)
+	return code, st == doneExited
+}
+
+// endedShell reports whether the watched command ended the slot's shell.
+func (w *runWatch) endedShell() bool {
+	_, ok := w.shellExitStatus()
+	return ok
+}
+
+// shellExitOutput is the output of a hooked command that ended the slot's
+// shell, cut from the snapshot the shell's exit hook took while the pane
+// still existed, against the bottom of the pane read as the watch began. ok
+// is false when there is no snapshot or no start to cut it against.
+func (w *runWatch) shellExitOutput(start *watchStart, echoes []string) (outputCut, bool) {
+	if start == nil || !w.endedShell() {
+		return outputCut{}, false
+	}
+	snap, ok := w.snap.hook.readSnapshot()
+	if !ok {
+		return outputCut{}, false
+	}
+	cut := cutOutput(start.before, snap, start.typed)
+	if cut.Cleared {
+		return outputCut{}, false
+	}
+	if !cut.Earlier {
+		cut.Lines = dropEcho(cut.Lines, echoes)
+	}
+	return cut, true
 }
 
 // report is the exitStatus and exitCode a watch returns, and whether the
@@ -356,6 +447,11 @@ func (w *runWatch) report(ctx context.Context, b Backend, pane paneRef) (string,
 		}
 		state, err := b.Foreground(ctx, pane)
 		if err != nil || state == nil || !state.IsAlive {
+			// A hooked command that ended its shell, as exit does, left its
+			// status in the shell's exit hook.
+			if code, st := w.snap.status(); w.snap.hook != nil && st == exitWritten {
+				return exitStatusExited, &code, false
+			}
 			return exitStatusUnknown, nil, false
 		}
 		code, st := w.snap.status()
@@ -391,25 +487,69 @@ func (w *runWatch) report(ctx context.Context, b Backend, pane paneRef) (string,
 // ---- Starting the command ----
 
 // startCommand types command into the slot and returns the echoes the monitor
-// drops. At a shell prompt it writes a run directory, makes it the slot's
+// drops, and the bottom of the pane read just before the line was typed, which
+// the watch's output is cut against.
+//
+// In a slot whose prompt hook reports commands (see hookable), the command is
+// typed as it is, under a fresh token the hook writes its status against, and
+// that token is the slot's record. A command that ends the shell, as exit
+// does, ends the slot with it, and the shell's exit hook reports its status as
+// the shell goes. In a shell the server did not start that records its
+// commands (see recordable), the command is typed as it is and its row in the
+// history is the record. Every other slot takes startWrapped, which types a
+// program in front of the shell, such as ssh or a REPL, the bare command.
+//
+// The caller holds the pane's lock (see claimForCommand).
+func (s *slots) startCommand(ctx context.Context, tgt paneTarget, command string) ([]string, *watchStart, error) {
+	if hs, _, ok := s.hookable(ctx, tgt.Ref, command); ok {
+		if token, err := newToken(); err == nil && hs.arm(token, false) == nil {
+			start := readWatchStart(ctx, s.b, tgt.Ref, command)
+			rec := s.runs.installHooked(tgt.Slot, hs, token)
+			if _, err := s.sendValidated(ctx, tgt.Ref, command, true, true); err != nil {
+				hs.disarm()
+				s.runs.dropIf(tgt.Slot, rec)
+				return nil, nil, err
+			}
+			return []string{command}, start, nil
+		}
+	}
+	if key, ok := s.recordable(ctx, tgt.Ref, command); ok {
+		start := readWatchStart(ctx, s.b, tgt.Ref, command)
+		facts, _ := s.b.PaneFacts(ctx, tgt.Ref)
+		rec := s.runs.installRecorded(tgt.Slot, &recordedRun{
+			history: s.history, key: key, command: command, t0: time.Now(), cwd: facts.Cwd,
+		})
+		if _, err := s.sendValidated(ctx, tgt.Ref, command, true, true); err != nil {
+			s.runs.dropIf(tgt.Slot, rec)
+			return nil, nil, err
+		}
+		return []string{command}, start, nil
+	}
+	return s.startWrapped(ctx, tgt, command)
+}
+
+// startWrapped is the path for a slot with neither the hook nor a history to
+// read. At a shell prompt it writes a run directory, makes it the slot's
 // record and types the line that sources it; anywhere else it types the bare
 // command and drops the slot's record, because the latest start-and-watch then
 // started a command whose status nobody can know. A run directory that cannot
 // be written is the same as no prompt.
-func (s *slots) startCommand(ctx context.Context, tgt paneTarget, command string) ([]string, error) {
+func (s *slots) startWrapped(ctx context.Context, tgt paneTarget, command string) ([]string, *watchStart, error) {
 	if shell := s.wrapperFor(ctx, tgt.Ref); shell != "" {
 		if run, err := prepareRun(shell, command); err == nil {
+			start := readWatchStart(ctx, s.b, tgt.Ref, run.typed)
 			rec := s.runs.install(tgt.Slot, run.dir)
 			if _, err := s.sendValidated(ctx, tgt.Ref, run.typed, true, true); err != nil {
 				s.runs.dropIf(tgt.Slot, rec)
-				return nil, err
+				return nil, nil, err
 			}
-			return run.echoes(), nil
+			return run.echoes(), start, nil
 		}
 	}
 	s.runs.drop(tgt.Slot)
+	start := readWatchStart(ctx, s.b, tgt.Ref, command)
 	if _, err := s.sendValidated(ctx, tgt.Ref, command, true, true); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return []string{command}, nil
+	return []string{command}, start, nil
 }

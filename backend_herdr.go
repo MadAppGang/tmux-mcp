@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -39,6 +41,10 @@ import (
 type herdrBackend struct {
 	bin string
 	reg *herdrRegistry
+
+	// socket is the server's socket, for the requests the CLI has no command
+	// for. Empty until known; see socketPath.
+	socket string
 
 	// layouts holds the agent stamps and the grid modes, in a file of its own
 	// that older binaries never rewrite. See herdrLayoutStore. It is nil in a
@@ -85,6 +91,7 @@ func newHerdrBackend() (*herdrBackend, error) {
 		return nil, err
 	}
 	b := &herdrBackend{
+		socket:  os.Getenv("HERDR_SOCKET_PATH"),
 		bin:     herdrBin(),
 		reg:     &herdrRegistry{path: path},
 		layouts: &herdrLayoutStore{path: herdrLayoutPath(path)},
@@ -344,6 +351,7 @@ func (b *herdrBackend) OpenBeside(ctx context.Context, place placement, s agentS
 	if b.cwd != "" {
 		args = append(args, "--cwd", b.cwd)
 	}
+	args = append(args, b.spawnEnvFlags(ctx)...)
 	var res struct {
 		Pane herdrPane `json:"pane"`
 	}
@@ -398,6 +406,7 @@ func (b *herdrBackend) OpenWindow(ctx context.Context, s agentSession, title str
 	if b.cwd != "" {
 		args = append(args, "--cwd", b.cwd)
 	}
+	args = append(args, b.spawnEnvFlags(ctx)...)
 	var res struct {
 		RootPane herdrPane `json:"root_pane"`
 	}
@@ -421,6 +430,24 @@ func (b *herdrBackend) OpenWindow(ctx context.Context, s agentSession, title str
 		return paneRef{}, err
 	}
 	return pane, nil
+}
+
+// spawnEnvFlags is the environment of spawnEnv as --env flags. herdr launches
+// its own SHELL, which is taken to be this process's, and a new pane inherits
+// the variables this process has.
+func (b *herdrBackend) spawnEnvFlags(ctx context.Context) []string {
+	f := launchFacts{shellPath: os.Getenv("SHELL"), original: os.LookupEnv, mux: "herdr"}
+	if p, err := exec.LookPath(b.bin); err == nil {
+		if abs, err := filepath.Abs(p); err == nil {
+			f.muxBin = abs
+		}
+	}
+	env := spawnEnv(ctx, f)
+	flags := make([]string, 0, 2*len(env))
+	for _, kv := range env {
+		flags = append(flags, "--env", kv)
+	}
+	return flags
 }
 
 func (b *herdrBackend) OpenIsolated(ctx context.Context) (paneRef, error) {
@@ -536,7 +563,7 @@ func (b *herdrBackend) AgentRecords(ctx context.Context, s agentSession) (map[pa
 	}
 	for _, e := range entries {
 		rec := herdrRecord(e, stamps, owners)
-		if rec.Owner != ownerAgent || rec.Session != mark || !ownedKind(rec.Kind) {
+		if !sessionOwner(rec.Owner) || rec.Session != mark || !ownedKind(rec.Kind) {
 			continue
 		}
 		reg[rec.Ref] = rec
@@ -803,17 +830,34 @@ func plainHerdrKey(name string) (key, seq string, named bool) {
 }
 
 // Capture reads the pane's text. lines <= 0 is the visible screen, as under
-// tmux; otherwise the last lines rendered, soft wraps kept as they appear.
+// tmux; otherwise the last lines lines, read with wrapped rows joined. A read
+// from the bottom ends at the cursor row, which a shell's prompt may leave
+// blank, so it asks for more rows than lines until it has enough. It reaches
+// no further back than bottomRowLimit rows.
 func (b *herdrBackend) Capture(ctx context.Context, p paneRef, lines int, colors bool) (string, error) {
 	if isolatedRef(p) {
 		return b.iso.Capture(ctx, p, lines, colors)
 	}
-	args := []string{"pane", "read", p.target()}
 	if lines > 0 {
-		args = append(args, "--source", "recent", "--lines", strconv.Itoa(lines))
-	} else {
-		args = append(args, "--source", "visible")
+		prev := ""
+		return lastLines(lines, func(rows int) (string, bool, error) {
+			rows = min(rows, bottomRowLimit)
+			args := []string{"pane", "read", p.target(), "--source", "recent-unwrapped",
+				"--lines", strconv.Itoa(rows)}
+			if colors {
+				args = append(args, "--format", "ansi")
+			}
+			out, err := b.run(ctx, args...)
+			if err != nil {
+				return "", false, err
+			}
+			text := string(out)
+			top := rows >= bottomRowLimit || (prev != "" && text == prev)
+			prev = text
+			return text, top, nil
+		})
 	}
+	args := []string{"pane", "read", p.target(), "--source", "visible"}
 	if colors {
 		args = append(args, "--format", "ansi")
 	}
@@ -822,6 +866,49 @@ func (b *herdrBackend) Capture(ctx context.Context, p paneRef, lines int, colors
 		return "", err
 	}
 	return strings.TrimRight(string(out), "\n"), nil
+}
+
+// BottomLines reads the last bottomRowLimit rows from the bottom, which ends
+// at the cursor row, joined into lines; a second read of the same rows
+// unjoined counts them.
+func (b *herdrBackend) BottomLines(ctx context.Context, p paneRef) (bottomRead, error) {
+	if isolatedRef(p) {
+		return b.iso.BottomLines(ctx, p)
+	}
+	limit := strconv.Itoa(bottomRowLimit)
+	joined, err := b.run(ctx, "pane", "read", p.target(), "--source", "recent-unwrapped", "--lines", limit)
+	if err != nil {
+		return bottomRead{}, err
+	}
+	rows, err := b.run(ctx, "pane", "read", p.target(), "--source", "recent", "--lines", limit)
+	if err != nil {
+		return bottomRead{}, err
+	}
+	// The read leaves out blank rows at its end, a blank cursor row among
+	// them, so its row count can fall short of the rows it covered. A read of
+	// bottomRowLimit rows that holds more than a read of one row fewer has a
+	// row the shorter one does not: the history goes on above it, so the read
+	// is full.
+	n := herdrRowCount(rows)
+	if n < bottomRowLimit {
+		fewer, err := b.run(ctx, "pane", "read", p.target(), "--source", "recent",
+			"--lines", strconv.Itoa(bottomRowLimit-1))
+		if err == nil && herdrRowCount(fewer) < n {
+			n = bottomRowLimit
+		}
+	}
+	return bottomRead{Lines: paneLines(string(joined)), Rows: n}, nil
+}
+
+// herdrRowCount is the number of rows in a row read: one per newline, and one
+// more for a last row with no newline after it.
+func herdrRowCount(raw []byte) int {
+	text := string(raw)
+	n := strings.Count(text, "\n")
+	if text != "" && !strings.HasSuffix(text, "\n") {
+		n++
+	}
+	return n
 }
 
 // Screen is the visible screen with its styling, measured from the layout.
@@ -1400,4 +1487,251 @@ func herdrPaneShellPID(pane string) (int, error) {
 	defer cancel()
 	b := &herdrBackend{bin: herdrBin()}
 	return b.shellPID(ctx, pane)
+}
+
+// ---- Pages of rows ----
+
+// ReadRows on herdr selects the rows over the server's socket.
+//
+// A selection addresses rows absolutely, counted from the oldest row the pane
+// still holds, so no scrolling is needed and the user's view is not touched.
+// The pane holds max_offset_from_bottom + viewport_rows rows. herdr reports
+// no cursor, so the last row is the last one with text, found by halving the
+// visible rows: at a prompt that is the cursor row.
+//
+// A selection joins wrapped rows and drops blank lines at its end. Whether
+// the page's first row continues the row above is read by selecting both
+// rows and the upper one alone: two rows that are one line come back as one
+// line, longer than the upper row.
+// HistoryMark on herdr: herdr does not count the rows its history drops, so
+// only the isolated server's panes have a count.
+func (b *herdrBackend) HistoryMark(ctx context.Context, p paneRef) (historyMark, error) {
+	if isolatedRef(p) {
+		return b.iso.HistoryMark(ctx, p)
+	}
+	return historyMark{}, nil
+}
+
+func (b *herdrBackend) ReadRows(ctx context.Context, p paneRef, offset, rows int) (rowPage, error) {
+	if isolatedRef(p) {
+		return b.iso.ReadRows(ctx, p, offset, rows)
+	}
+	id := p.target()
+	var got struct {
+		Pane struct {
+			Scroll *struct {
+				Max      int `json:"max_offset_from_bottom"`
+				Viewport int `json:"viewport_rows"`
+			} `json:"scroll"`
+		} `json:"pane"`
+	}
+	if err := b.call(ctx, "pane.get", map[string]any{"pane_id": id}, &got); err != nil {
+		return rowPage{}, err
+	}
+	if got.Pane.Scroll == nil || got.Pane.Scroll.Viewport <= 0 {
+		return rowPage{}, fmt.Errorf("%s: the pane reported no rows", multiplexerRefused)
+	}
+	width := 0
+	if panes, err := b.layout(ctx, id); err == nil {
+		width = panes[id].Width
+	}
+	if width <= 0 {
+		return rowPage{}, fmt.Errorf("%s: the pane reported no width", multiplexerRefused)
+	}
+	held, viewport := got.Pane.Scroll.Max+got.Pane.Scroll.Viewport, got.Pane.Scroll.Viewport
+	// The layout's rectangle can be wider than the terminal it holds, and a
+	// selection past the last column is refused, so the last column that
+	// answers is found first.
+	for ; width > 1; width-- {
+		err := b.call(ctx, "pane.selection.read", map[string]any{
+			"pane_id": id,
+			"anchor":  map[string]int{"row": held - 1, "col": 0},
+			"cursor":  map[string]int{"row": held - 1, "col": width - 1},
+		}, nil)
+		var he *herdrError
+		if err == nil {
+			break
+		}
+		if !errors.As(err, &he) || he.Code != "selection_unavailable" {
+			return rowPage{}, err
+		}
+	}
+	sel := func(a, c int) (string, error) {
+		var r struct {
+			Text string `json:"text"`
+		}
+		err := b.call(ctx, "pane.selection.read", map[string]any{
+			"pane_id": id,
+			"anchor":  map[string]int{"row": a, "col": 0},
+			"cursor":  map[string]int{"row": c, "col": width - 1},
+		}, &r)
+		return r.Text, err
+	}
+
+	// The last row with text: the smallest r whose rows r..held-1 are blank,
+	// minus one. A pane with no text in view ends at the top of the view.
+	lo, hi := held-viewport, held
+	for lo < hi {
+		mid := (lo + hi) / 2
+		text, err := sel(mid, held-1)
+		if err != nil {
+			return rowPage{}, err
+		}
+		if strings.TrimSpace(text) == "" {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	last := max(lo-1, held-viewport)
+
+	page := rowPage{Total: last + 1}
+	if offset < 0 || offset >= page.Total || rows <= 0 {
+		return page, nil
+	}
+	end := last - offset
+	start := max(0, end-rows+1)
+	text, err := sel(start, end)
+	if err != nil {
+		return rowPage{}, err
+	}
+	page.Lines, page.Rows = paneLines(text), end-start+1
+	if start > 0 {
+		both, err := sel(start-1, start)
+		if err != nil {
+			return rowPage{}, err
+		}
+		upper, err := sel(start-1, start-1)
+		if err != nil {
+			return rowPage{}, err
+		}
+		page.Partial = !strings.Contains(both, "\n") && len(strings.TrimRight(both, " ")) > len(strings.TrimRight(upper, " "))
+	}
+	return page, nil
+}
+
+// ---- herdr's socket ----
+
+// herdrSocketTimeout bounds one request on the socket when the caller's
+// context has no deadline of its own.
+const herdrSocketTimeout = 5 * time.Second
+
+// socketPath is the herdr server's socket: the one herdr named in this
+// process's environment, or else the one its status reports.
+func (b *herdrBackend) socketPath(ctx context.Context) (string, error) {
+	if b.socket != "" {
+		return b.socket, nil
+	}
+	out, err := exec.CommandContext(ctx, b.bin, "status", "server").Output()
+	if err != nil {
+		return "", multiplexerError(err, "")
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if s, ok := strings.CutPrefix(strings.TrimSpace(line), "socket: "); ok && s != "" {
+			b.socket = s
+			return s, nil
+		}
+	}
+	return "", fmt.Errorf("%s: no server socket", multiplexerRefused)
+}
+
+// call sends one request on herdr's socket and decodes its result into out.
+// The server answers one request per connection and then closes it.
+func (b *herdrBackend) call(ctx context.Context, method string, params any, out any) error {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, herdrSocketTimeout)
+		defer cancel()
+	}
+	path, err := b.socketPath(ctx)
+	if err != nil {
+		return err
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", path)
+	if err != nil {
+		return multiplexerError(err, "")
+	}
+	defer conn.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	req, err := json.Marshal(map[string]any{"id": "1", "method": method, "params": params})
+	if err != nil {
+		return err
+	}
+	if _, err := conn.Write(append(req, '\n')); err != nil {
+		return multiplexerError(err, "")
+	}
+	var env struct {
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.NewDecoder(conn).Decode(&env); err != nil {
+		return fmt.Errorf("%s: unreadable answer: %w", multiplexerRefused, err)
+	}
+	if env.Error != nil {
+		return (&herdrError{Code: env.Error.Code, Message: scrubHerdrIDs(env.Error.Message)}).asErr()
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(env.Result, out)
+}
+
+// Borrow writes the registry record and the owners entry for a lent pane.
+func (b *herdrBackend) Borrow(ctx context.Context, p paneRef, s agentSession, slot int) error {
+	if isolatedRef(p) {
+		return errors.New("an isolated pane cannot be lent")
+	}
+	pane, err := b.paneGet(ctx, p.target())
+	if err != nil {
+		return err
+	}
+	if err := b.reg.upsert(herdrEntry{PaneID: pane.PaneID, TerminalID: pane.TerminalID,
+		Owner: ownerBorrowed, Slot: slot}); err != nil {
+		return err
+	}
+	if b.owners == nil {
+		return nil
+	}
+	return b.owners.upsert(func() (map[string]string, error) { return b.livePanes(ctx) },
+		herdrOwner{PaneID: pane.PaneID, TerminalID: pane.TerminalID, AgentSession: s.mark(),
+			Kind: string(paneBorrowed)})
+}
+
+// PaneFacts reads the pane's working directory and the agent herdr says runs
+// in it, from one pane.get.
+func (b *herdrBackend) PaneFacts(ctx context.Context, p paneRef) (paneFacts, error) {
+	if isolatedRef(p) {
+		return b.iso.PaneFacts(ctx, p)
+	}
+	var got struct {
+		Pane struct {
+			Cwd           *string `json:"cwd"`
+			ForegroundCwd *string `json:"foreground_cwd"`
+			Agent         *string `json:"agent"`
+			DisplayAgent  *string `json:"display_agent"`
+		} `json:"pane"`
+	}
+	if err := b.call(ctx, "pane.get", map[string]any{"pane_id": p.target()}, &got); err != nil {
+		return paneFacts{}, err
+	}
+	var f paneFacts
+	for _, c := range []*string{got.Pane.ForegroundCwd, got.Pane.Cwd} {
+		if c != nil && *c != "" {
+			f.Cwd = *c
+			break
+		}
+	}
+	for _, a := range []*string{got.Pane.Agent, got.Pane.DisplayAgent} {
+		if a != nil && *a != "" {
+			f.Agent = *a
+			break
+		}
+	}
+	return f, nil
 }

@@ -8,7 +8,7 @@ import (
 )
 
 // channelInstructions is injected as server instructions when channel mode is enabled.
-const channelInstructions = `tmux-mcp is running in channel mode.
+const channelInstructions = `This terminal server is running in channel mode.
 
 You will receive proactive notifications for helper-pane events via
 notifications/claude/channel. Each notification includes:
