@@ -93,11 +93,21 @@ func isolateTmux() (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("create TMUX_TMPDIR: %w", err)
 	}
-	// An empty ZDOTDIR — an empty directory with no .zshrc — is precisely what
+	// An empty ZDOTDIR — a directory with no .zshrc — is precisely what
 	// suppresses the user's zsh configuration.
 	zdotDir, err := os.MkdirTemp("", "tmux-mcp-zdot-*")
 	if err != nil {
 		os.RemoveAll(tmuxTmp)
+		return nil, fmt.Errorf("create ZDOTDIR: %w", err)
+	}
+	// An empty .zshenv keeps it empty of settings, not of files: a ZDOTDIR
+	// with no startup file at all makes zsh run zsh-newuser-install, which
+	// asks its questions at the prompt where the tests type their commands.
+	// Tests write and remove .zshrc, so the guard is the one file none of
+	// them touches.
+	if err := os.WriteFile(filepath.Join(zdotDir, ".zshenv"), nil, 0o644); err != nil {
+		os.RemoveAll(tmuxTmp)
+		os.RemoveAll(zdotDir)
 		return nil, fmt.Errorf("create ZDOTDIR: %w", err)
 	}
 

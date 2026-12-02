@@ -23,8 +23,8 @@ const ttyProbeSupported = true
 // it for darwin, and the value is fixed by the BSD ioctl encoding.
 const fionread = 0x4004667f
 
-// ttyInputState reports whether the program reading a tty has switched its line
-// editor on, and how many bytes are queued on it that nobody has read yet.
+// ttyInputState reports how the program reading a tty has set its line
+// discipline, and how many bytes are queued on it that nobody has read yet.
 //
 // A shell's line editor (zle, readline, fish's reader) puts the terminal into
 // non-canonical mode while it waits at the prompt, and the kernel keeps the
@@ -33,26 +33,30 @@ const fionread = 0x4004667f
 // is the one signal that tells the two apart and is the same on every
 // multiplexer, because it lives on the tty and not in the multiplexer.
 //
+// A line editor also switches ECHO off, because it draws what is typed itself.
+// A single-key read, such as zsh's `read -q` asking a question from an rc
+// file, leaves ICANON off and ECHO on: echo says which of the two it is.
+//
 // FIONREAD on the slave side counts typed bytes the reader has not consumed.
 // Bytes that sit there are bytes an rc file can still throw away.
 //
 // The tty is opened read-only, without becoming its controlling terminal and
 // without blocking, and closed again before returning. Nothing is read from it.
-func ttyInputState(path string) (lineEditing bool, pending int, err error) {
+func ttyInputState(path string) (modes ttyModes, err error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOCTTY|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return false, 0, fmt.Errorf("open tty: %w", err)
+		return ttyModes{}, fmt.Errorf("open tty: %w", err)
 	}
 	defer unix.Close(fd)
 	tio, err := unix.IoctlGetTermios(fd, unix.TIOCGETA)
 	if err != nil {
-		return false, 0, fmt.Errorf("read termios: %w", err)
+		return ttyModes{}, fmt.Errorf("read termios: %w", err)
 	}
 	n, err := unix.IoctlGetInt(fd, fionread)
 	if err != nil {
-		return false, 0, fmt.Errorf("read input queue: %w", err)
+		return ttyModes{}, fmt.Errorf("read input queue: %w", err)
 	}
-	return tio.Lflag&unix.ICANON == 0, n, nil
+	return ttyModes{nonCanonical: tio.Lflag&unix.ICANON == 0, echo: tio.Lflag&unix.ECHO != 0, pending: n}, nil
 }
 
 // ttyOfPID returns the path of a process's controlling terminal.

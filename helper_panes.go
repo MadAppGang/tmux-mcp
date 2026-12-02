@@ -1897,6 +1897,11 @@ const (
 // used only for a single line sent without Enter, which cannot have run.
 var (
 	errShellNotReady = errors.New("the shell did not become ready to read input, so nothing was typed")
+	// errShellAsking is errShellNotReady for a shell last seen reading a
+	// single key with echo on: a question, such as one its startup files ask
+	// with `read -q`, that any typed text would answer.
+	errShellAsking = fmt.Errorf("%w; it is waiting for a key press, as a question its startup files ask does: "+
+		"answer it in the pane, or remove the question from the startup files", errShellNotReady)
 	errInputNotTaken = errors.New("the shell did not read the keys that were sent, " +
 		"so they were not run; nothing was submitted")
 	errInputUnconfirmed = errors.New("could not confirm the shell read the input; " +
@@ -1979,8 +1984,9 @@ func hasLineEditor(cmd string) bool {
 type promptReading int
 
 const (
-	// promptNotYet: something else owns the tty, input is queued, or the
-	// pane's shell is running rather than waiting — sourcing its rc.
+	// promptNotYet: something else owns the tty, input is queued, the pane's
+	// shell is running rather than waiting — sourcing its rc — or it is
+	// reading single keys with echo on, as an rc's `read -q` question does.
 	promptNotYet promptReading = iota
 	// promptEditing: a line editor has the tty in non-canonical mode.
 	promptEditing
@@ -2019,6 +2025,10 @@ func readPrompt(s *PaneState) promptReading {
 		return promptNotYet
 	case s.LineEditing:
 		return promptEditing
+	case s.KeyReading:
+		// A key read with echo on is a question, such as one an rc file asks
+		// with `read -q`. The first key typed would answer it.
+		return promptNotYet
 	case s.ReadingTTY:
 		return promptCanonical
 	case !isShellProcess(s.ForegroundCmd):
@@ -2081,6 +2091,7 @@ func (s *slots) waitForShellReady(ctx context.Context, pane paneRef, budget time
 	streak := 0
 	var opaqueSince, settledSince time.Time
 	var lastScreen string
+	var notReady error
 	for {
 		state, err := s.b.Foreground(ctx, pane)
 		if errors.Is(err, errPaneGone) {
@@ -2089,6 +2100,10 @@ func (s *slots) waitForShellReady(ctx context.Context, pane paneRef, budget time
 		reading := promptNotYet
 		if err == nil {
 			reading = readPrompt(state)
+		}
+		notReady = errShellNotReady
+		if err == nil && state != nil && state.ForegroundPID == state.PanePID && state.KeyReading {
+			notReady = errShellAsking
 		}
 		now := time.Now()
 		switch reading {
@@ -2125,7 +2140,7 @@ func (s *slots) waitForShellReady(ctx context.Context, pane paneRef, budget time
 			settledSince = time.Time{}
 		}
 		if time.Now().After(deadline) || !sleepCtx(ctx, readyPollInterval) {
-			return errShellNotReady
+			return notReady
 		}
 	}
 }
@@ -2689,8 +2704,9 @@ func (s *slots) execWrapped(ctx context.Context, pane paneRef, command string) (
 			removeFiles()
 			return false
 		})
-		return timedOutOutcome(outFile)
+		return s.windowWrapped(ctx, pane, timedOutOutcome(outFile), true)
 	}
+	finished := func(o *execOutcome) *execOutcome { return s.windowWrapped(ctx, pane, o, false) }
 
 	shell := wrapperShell(s.paneShell(ctx, pane), s.shell)
 	wrapped := wrapCommand(shell, command, startFile, outFile, statusFile, exitFile)
@@ -2714,9 +2730,9 @@ func (s *slots) execWrapped(ctx context.Context, pane paneRef, command string) (
 			if err != nil {
 				return nil, fmt.Errorf("read output file: %w", err)
 			}
-			return &execOutcome{Output: strings.TrimRight(string(out), "\n"), ExitCode: code}, nil
+			return finished(&execOutcome{Output: strings.TrimRight(string(out), "\n"), ExitCode: code}), nil
 		case exitUnreadable:
-			return unreadableOutcome(outFile), nil
+			return finished(unreadableOutcome(outFile)), nil
 		}
 		state, err := s.b.Foreground(ctx, pane)
 		// A shell that exited has ended the pipeline with it — errexit on a
@@ -2725,7 +2741,7 @@ func (s *slots) execWrapped(ctx context.Context, pane paneRef, command string) (
 		if shellGone(state, err) {
 			outcome := finishedOutcome(outFile, statusFile, exitFile)
 			outcome.ShellExited = true
-			return outcome, nil
+			return finished(outcome), nil
 		}
 		// A command that started and whose shell is back at its prompt has
 		// finished; a status it has not moved into place by now will not come.
@@ -2733,7 +2749,7 @@ func (s *slots) execWrapped(ctx context.Context, pane paneRef, command string) (
 			if promptSince.IsZero() {
 				promptSince = time.Now()
 			} else if time.Since(promptSince) >= exitStatusGrace {
-				return finishedOutcome(outFile, statusFile, exitFile), nil
+				return finished(finishedOutcome(outFile, statusFile, exitFile)), nil
 			}
 		} else {
 			promptSince = time.Time{}
@@ -2755,6 +2771,61 @@ func timedOutOutcome(outFile string) *execOutcome {
 		partial = strings.TrimRight(string(data), "\n")
 	}
 	return &execOutcome{Output: partial, ExitCode: -1, TimedOut: true}
+}
+
+// windowWrapped gives a wrapped command's result the output window every
+// execute-command result has: the last bottomRowLimit lines, how many lines
+// the output has in all, and, when it has more, the capture-pane offset that
+// reads the rows above the lines returned, with the note that names it.
+//
+// The wrapper's file holds the whole output, so the count is exact. The
+// offset is read from the pane, which shows the same output: the lines
+// returned end at the pane's last output line, below which the pane holds the
+// prompt once the command has ended, and only the cursor's row while it runs.
+// A pane that is gone, or whose last output line is not found just above its
+// prompt, gives no offset.
+func (s *slots) windowWrapped(ctx context.Context, pane paneRef, o *execOutcome, running bool) *execOutcome {
+	if o == nil {
+		return o
+	}
+	var lines []string
+	if o.Output != "" {
+		lines = strings.Split(o.Output, "\n")
+	}
+	total := len(lines)
+	if total <= bottomRowLimit {
+		o.Window = outputWindow{TotalLines: &total}
+		return o
+	}
+	lines = lines[total-bottomRowLimit:]
+	o.Output = strings.Join(lines, "\n")
+	o.Window = outputWindow{TotalLines: &total, HasEarlier: true}
+	if o.ShellExited {
+		return o
+	}
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hookedReadTimeout)
+	defer cancel()
+	below := 0
+	if !running {
+		now, err := s.b.BottomLines(readCtx, pane)
+		if err != nil {
+			return o
+		}
+		last := strings.TrimRight(lines[len(lines)-1], " \t\r")
+		n, ok := snapshotCurrent([]string{last}, now.Lines)
+		if !ok {
+			return o
+		}
+		below = n
+	}
+	read, err := readLastLinesAt(readCtx, s.b, pane, below, bottomRowLimit)
+	if err != nil || len(read.Lines) == 0 {
+		return o
+	}
+	off := below + read.Rows
+	o.Window.EarlierOffset = &off
+	o.Notes = append(o.Notes, earlierNote(off))
+	return o
 }
 
 // unreadableOutcome is the result for a command that finished without a status

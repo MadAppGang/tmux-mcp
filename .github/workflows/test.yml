@@ -14,6 +14,14 @@ jobs:
           go-version-file: go.mod
       - name: Install tmux, fish, sqlite3 and zsh
         run: sudo apt-get update && sudo apt-get install -y tmux fish sqlite3 zsh
+      # Ubuntu's /etc/zsh/zshrc runs compinit, and compinit stops at a question
+      # when a completion directory can be written by others, as some on the
+      # runner can. A user who met that question in their terminal would have
+      # fixed the directories, so the tests start from what that user has.
+      - name: Secure zsh's completion directories
+        run: |
+          { zsh -c 'autoload -U compaudit; compaudit' || true; } | xargs -r sudo chmod g-w,o-w
+          zsh -c 'autoload -U compaudit; compaudit'
       - name: Start tmux server
         run: tmux new-session -d -s ci
       - name: Build

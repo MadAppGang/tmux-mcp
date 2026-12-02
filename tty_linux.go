@@ -18,24 +18,24 @@ import (
 // input queue, which is what the readiness gate is built on.
 const ttyProbeSupported = true
 
-// ttyInputState reports whether the program reading a tty has switched its line
-// editor on, and how many bytes are queued on it that nobody has read yet. See
-// the darwin implementation for why these two facts are the readiness signal.
-func ttyInputState(path string) (lineEditing bool, pending int, err error) {
+// ttyInputState reports how the program reading a tty has set its line
+// discipline, and how many bytes are queued on it that nobody has read yet.
+// See the darwin implementation for why these facts are the readiness signal.
+func ttyInputState(path string) (modes ttyModes, err error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOCTTY|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return false, 0, fmt.Errorf("open tty: %w", err)
+		return ttyModes{}, fmt.Errorf("open tty: %w", err)
 	}
 	defer unix.Close(fd)
 	tio, err := unix.IoctlGetTermios(fd, unix.TCGETS)
 	if err != nil {
-		return false, 0, fmt.Errorf("read termios: %w", err)
+		return ttyModes{}, fmt.Errorf("read termios: %w", err)
 	}
 	n, err := unix.IoctlGetInt(fd, unix.TIOCINQ)
 	if err != nil {
-		return false, 0, fmt.Errorf("read input queue: %w", err)
+		return ttyModes{}, fmt.Errorf("read input queue: %w", err)
 	}
-	return tio.Lflag&unix.ICANON == 0, n, nil
+	return ttyModes{nonCanonical: tio.Lflag&unix.ICANON == 0, echo: tio.Lflag&unix.ECHO != 0, pending: n}, nil
 }
 
 // ttyOfPID returns the path of a process's controlling terminal, from the

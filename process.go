@@ -28,9 +28,13 @@ type PaneState struct {
 	// it are facts rather than zero values. Every gate that relies on them
 	// checks it first, and a probe that failed reads as "not ready".
 	InputKnown bool `json:"-"`
-	// LineEditing is true when the tty is in non-canonical mode: a line editor
-	// is reading it key by key.
+	// LineEditing is true when the tty is in non-canonical mode with echo off:
+	// a line editor is reading it key by key and drawing what is typed itself.
 	LineEditing bool `json:"-"`
+	// KeyReading is true when the tty is in non-canonical mode with echo on:
+	// a program reads single keys and lets the terminal echo them, as zsh's
+	// `read -q` does when an rc file asks a question. It is not a prompt.
+	KeyReading bool `json:"-"`
 	// PendingInput is how many typed bytes are queued on the tty unread.
 	PendingInput int `json:"-"`
 	// ReadingTTY is true when the pane's own process is in the foreground and
@@ -41,6 +45,13 @@ type PaneState struct {
 	// command line started it without one (see editorSwitchedOff), so a prompt
 	// read in canonical mode is what it does at rest.
 	EditorOff bool `json:"-"`
+}
+
+// ttyModes is what the tty probe reads from a terminal's line discipline.
+type ttyModes struct {
+	nonCanonical bool // ICANON is off: the reader takes input key by key
+	echo         bool // ECHO is on: the terminal echoes what is typed
+	pending      int  // typed bytes queued on the tty that nobody has read
 }
 
 // ttyOfPIDHook, when set, replaces the tty path every backend found for a
@@ -61,13 +72,14 @@ func fillInputState(state *PaneState, tty string) {
 	if state == nil || tty == "" {
 		return
 	}
-	lineEditing, pending, err := ttyInputState(tty)
+	modes, err := ttyInputState(tty)
 	if err != nil {
 		return
 	}
 	state.InputKnown = true
-	state.LineEditing = lineEditing
-	state.PendingInput = pending
+	state.LineEditing = modes.nonCanonical && !modes.echo
+	state.KeyReading = modes.nonCanonical && modes.echo
+	state.PendingInput = modes.pending
 	if state.PanePID > 0 && state.ForegroundPID == state.PanePID {
 		state.ReadingTTY = readingTTY(state.PanePID)
 		if hasLineEditor(state.ForegroundCmd) {

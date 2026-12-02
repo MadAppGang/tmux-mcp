@@ -89,7 +89,8 @@ fields keep their meaning: `exitStatus` (`"exited"`, `"running"`, `"unknown"`),
     of a full-screen program is refused, and a negative offset is refused with `offset
     must be 0 or more`.
 - **Command results say where the output sits.** `execute-command` returns at most the
-  last 1000 lines of output, with `totalLines` (the whole output's line count while its
+  last 1000 lines of output, whichever way the command ran, the wrapper fallback
+  included, with `totalLines` (the whole output's line count while its
   command line is in the pane's history, `null` once it is not),
   `hasEarlier` and `earlierOffset`. When the output began above those lines, the note
   `earlier lines: capture-pane offset=N` names the read for the rest. The one-shot form
@@ -175,6 +176,15 @@ fields keep their meaning: `exitStatus` (`"exited"`, `"running"`, `"unknown"`),
 
 ### Fixed
 
+- **A command was typed into a question a shell asked before its first prompt.** A
+  startup file that asks with `read -q`, as zsh's `compinit` does when it finds
+  completion directories others can write, holds the terminal out of canonical mode the
+  way a line editor does. The server took it for a prompt, and the first key it typed
+  answered the question. A line editor turns echo off and a key read leaves it on, and
+  the server now tells them apart by that. It types nothing into such a shell. A new
+  slot whose shell is still asking when the wait runs out is closed, and the call fails
+  with `the shell did not become ready to read input, so nothing was typed; it is
+  waiting for a key press, …`.
 - **`capture-pane` `lines` was one line short on herdr.** `lines: 5` returned 4 lines.
 - **`run-in-repl` with `promptPattern: ">>> "` timed out.** The trailing space never
   matched the trimmed screen.

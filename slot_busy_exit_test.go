@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -234,6 +235,56 @@ func TestLongOutputWindowTouchesEarlierPage(t *testing.T) {
 				len(lines), lines[0], r.Body["totalLines"], r.Body["hasEarlier"])
 		}
 	})
+}
+
+// TestWrappedLongOutputKeepsLast1000Lines: a command that takes the wrapper
+// path has the same output window as one the prompt hook reports. The slot
+// runs bash under a default-command, which gets no prompt hook, so
+// execute-command types the wrapper there; the screen shows it. The result
+// keeps the last 1000 lines, counts them all, and names the offset whose page
+// is the lines just above.
+//
+// REGRESSION: on the wrapper path execute-command returned the whole output, with no totalLines, hasEarlier or earlierOffset
+func TestWrappedLongOutputKeepsLast1000Lines(t *testing.T) {
+	bash, err := lookBash()
+	if err != nil {
+		t.Skip(err)
+	}
+	useDefaultCommand(t, "exec "+bash+" --norc --noprofile")
+	c, _ := agentPaneFixture(t)
+
+	qaExec(t, c, map[string]any{"slot": 2, "command": "true"})
+	if screen := qaCapture(t, c, map[string]any{"slot": 2}); !strings.Contains(strings.Join(screen.lines, "\n"), "tmux-mcp-") {
+		t.Fatalf("slot 2 does not show the wrapper, so the command did not take the wrapper path: %q", screen.lines)
+	}
+
+	r := qaExec(t, c, map[string]any{"slot": 2, "command": "seq 1 1500", "timeoutSeconds": 30})
+	lines := qaLines(r.str("output"))
+	if len(lines) != 1000 || lines[0] != "501" || lines[999] != "1500" {
+		t.Errorf("seq 1 1500 returned %d lines, want 501..1500", len(lines))
+	}
+	if n, ok := r.num("totalLines"); !ok || n != 1500 {
+		t.Errorf("totalLines is %v, want 1500", r.Body["totalLines"])
+	}
+	off, ok := r.num("earlierOffset")
+	if !r.boolean("hasEarlier") || !ok || off <= 0 {
+		t.Fatalf("hasEarlier %v earlierOffset %v, want true and a positive offset", r.Body["hasEarlier"], r.Body["earlierOffset"])
+	}
+	if want := fmt.Sprintf("earlier lines: capture-pane offset=%d", off); !containsString(r.Notes, want) {
+		t.Errorf("notes are %q, want %q", r.Notes, want)
+	}
+	p := qaCapture(t, c, map[string]any{"slot": 2, "offset": off, "lines": 2})
+	if len(p.lines) != 2 || p.lines[0] != "499" || p.lines[1] != "500" {
+		t.Errorf("the page at earlierOffset %d is %q, want 499 and 500", off, p.lines)
+	}
+
+	// Exactly 1000 lines fit: nothing lies above them.
+	r = qaExec(t, c, map[string]any{"slot": 2, "command": "seq 1 1000", "timeoutSeconds": 30})
+	lines = qaLines(r.str("output"))
+	if n, _ := r.num("totalLines"); len(lines) != 1000 || lines[0] != "1" || n != 1000 || r.boolean("hasEarlier") {
+		t.Errorf("seq 1 1000 returned %d lines, totalLines %v, hasEarlier %v; want all 1000 and nothing earlier",
+			len(lines), r.Body["totalLines"], r.Body["hasEarlier"])
+	}
 }
 
 // rowFilled is what marks a row of a typed line the line editor drew itself
