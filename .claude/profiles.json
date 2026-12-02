@@ -25,7 +25,8 @@
         "madbench@magus": "latest",
         "code-search@magus": "latest",
         "go@magus": "latest",
-        "orchestrator@magus": "latest"
+        "orchestrator@magus": "latest",
+        "aside@magus": "latest"
       },
       "createdAt": "2026-11-06T04:54:39.245Z",
       "updatedAt": "2026-12-01T09:34:26.071Z"
