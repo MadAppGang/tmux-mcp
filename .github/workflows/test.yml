@@ -12,8 +12,16 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Install tmux, fish, sqlite3 and zsh
+        run: sudo apt-get update && sudo apt-get install -y tmux fish sqlite3 zsh
+      # Ubuntu's /etc/zsh/zshrc runs compinit, and compinit stops at a question
+      # when a completion directory can be written by others, as some on the
+      # runner can. A user who met that question in their terminal would have
+      # fixed the directories, so the tests start from what that user has.
+      - name: Secure zsh's completion directories
+        run: |
+          { zsh -c 'autoload -U compaudit; compaudit' || true; } | xargs -r sudo chmod g-w,o-w
+          zsh -c 'autoload -U compaudit; compaudit'
       - name: Start tmux server
         run: tmux new-session -d -s ci
       - name: Build
@@ -21,6 +29,6 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test -v -count=1 -timeout 600s ./...
+        run: go test -v -count=1 -timeout 1800s ./...
         env:
           TERM: xterm-256color

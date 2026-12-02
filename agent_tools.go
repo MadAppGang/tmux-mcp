@@ -36,6 +36,7 @@ func registerAgentTools(s *server.MCPServer, sl *slots, emitter *ChannelEmitter)
 	registerWatchPane(s, sl, emitter)
 	registerClosePane(s, sl)
 	registerListSlots(s, sl)
+	registerListPanes(s, sl)
 	registerNotify(s, sl)
 }
 
@@ -105,7 +106,11 @@ func watchResultToToolResult(r *WatchResult) (*mcp.CallToolResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal watch result: %w", err)
 	}
-	return mcp.NewToolResultText(string(data)), nil
+	res := mcp.NewToolResultText(string(data))
+	for _, note := range r.Notes {
+		res.Content = append(res.Content, mcp.NewTextContent(note))
+	}
+	return res, nil
 }
 
 // ---- send-keys ----
@@ -214,7 +219,7 @@ func registerRunInREPL(s *server.MCPServer, sl *slots) {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 
-		promptRe, err := regexp.Compile(promptStr)
+		promptRe, err := regexp.Compile(trimPromptSpaces(promptStr))
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("invalid promptPattern %q: %v", promptStr, err)), nil
 		}
@@ -325,7 +330,16 @@ func registerExecuteCommand(s *server.MCPServer, sl *slots) {
 		// starts driving raw tmux. It delivers keystrokes like send-keys does, so
 		// it resolves like send-keys does.
 		mcp.WithDescription("Run a shell command in a helper pane and wait for it to complete. "+
-			"Returns the full output and the exit code. With no slot the command runs in helper "+
+			"Returns the output and the exit code. The output keeps at most the last 1000 lines; "+
+			"when the command printed more, hasEarlier is true and the earlier lines are read with "+
+			"capture-pane at offset earlierOffset, a page at a time, each page naming the offset of "+
+			"the next. totalLines is the whole output's line count, or null when its start is no "+
+			"longer in the pane's history. A slot where a command this server started is still "+
+			"running (one that timed out, or one start-and-watch started) gets nothing typed and "+
+			"answers that it is busy: wait for that command with watch-pane, or interrupt it with "+
+			"send-keys. In a slot running a program started some other way, such as ssh or a REPL, "+
+			"the command is typed as that program's input, and there is no exit code. "+
+			"With no slot the command runs in helper "+
 			"slot 1, a pane beside the agent that is created on first use and reused after that "+
 			"— never the agent's own pane or one the user opened."),
 		mcp.WithString("command",
@@ -371,8 +385,14 @@ func registerExecuteCommand(s *server.MCPServer, sl *slots) {
 			return withClampNote(res, err, "timeoutSeconds", clamped)
 		}
 
+		unlock, err := sl.claimForCommand(ctx, tgt)
+		if err != nil {
+			return mcp.NewToolResultErrorFromErr("failed to execute command",
+				fmt.Errorf("slot %d: %w", tgt.Slot, err)), nil
+		}
+		defer unlock()
 		sl.retitleForCommand(ctx, tgt, command)
-		outcome, err := sl.execInPane(ctx, tgt.Ref, command)
+		outcome, err := sl.execLocked(ctx, tgt.Ref, command)
 		if err != nil {
 			return mcp.NewToolResultErrorFromErr("failed to execute command",
 				fmt.Errorf("slot %d: %w", tgt.Slot, err)), nil
@@ -382,6 +402,7 @@ func registerExecuteCommand(s *server.MCPServer, sl *slots) {
 			Output:         outcome.Output,
 			ExitCode:       outcome.ExitCode,
 			TimedOut:       outcome.TimedOut,
+			outputFields:   fieldsOf(outcome.Window),
 		}, outcome)
 		return withClampNote(res, err, "timeoutSeconds", clamped)
 	})
@@ -433,7 +454,7 @@ const oneShotCleanupTimeout = 5 * time.Second
 // dead context is a command that does not run, leaving a live shell nobody can
 // see, list or reach for the lifetime of the machine.
 func runOneShot(ctx context.Context, sl *slots, command string) (*mcp.CallToolResult, error) {
-	pane, err := sl.b.OpenIsolated(ctx)
+	pane, err := sl.spawning(ctx, sl.b.OpenIsolated)
 	if err != nil {
 		return mcp.NewToolResultErrorFromErr("failed to open a pane for the command", err), nil
 	}
@@ -441,6 +462,7 @@ func runOneShot(ctx context.Context, sl *slots, command string) (*mcp.CallToolRe
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), oneShotCleanupTimeout)
 		defer cancel()
 		_ = sl.b.Close(closeCtx, pane)
+		sl.forgetPane(pane)
 	}()
 
 	if err := sl.waitForShellReady(ctx, pane, newPaneReadyTimeout); err != nil {
@@ -452,9 +474,10 @@ func runOneShot(ctx context.Context, sl *slots, command string) (*mcp.CallToolRe
 		return mcp.NewToolResultErrorFromErr("failed to execute command", err), nil
 	}
 	return execToolResult(oneShotResult{
-		Output:   outcome.Output,
-		ExitCode: outcome.ExitCode,
-		TimedOut: outcome.TimedOut,
+		Output:     outcome.Output,
+		ExitCode:   outcome.ExitCode,
+		TimedOut:   outcome.TimedOut,
+		TotalLines: outcome.Window.TotalLines,
 	}, outcome)
 }
 
@@ -473,6 +496,9 @@ func execToolResult(v any, outcome *execOutcome) (*mcp.CallToolResult, error) {
 	if outcome.ShellExited {
 		res.Content = append(res.Content, mcp.NewTextContent(shellExitedNote))
 	}
+	for _, note := range outcome.Notes {
+		res.Content = append(res.Content, mcp.NewTextContent(note))
+	}
 	return res, err
 }
 
@@ -485,10 +511,14 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 			"optional, and with none the watch ends on its triggers (by default when the command "+
 			"exits or prints an error). With no slot the command starts in helper slot 1, a "+
 			"reusable pane beside the agent in the user's own window — so a dev server started "+
-			"here stays visible and can be watched again later. At a shell prompt the command "+
-			"runs in a subshell (under fish, in a child fish), so cd, export, source "+
-			".venv/bin/activate or nvm use do not persist into later commands in the slot; to "+
-			"change the slot's shell itself, use send-keys. The result's exitStatus is \"exited\" "+
+			"here stays visible and can be watched again later. In a slot the server opened, the "+
+			"command runs in the slot's shell as if typed there, so cd and export persist and exit "+
+			"ends the slot; in a pane the server did not start, or for a multi-line command, it "+
+			"may run in a subshell (under fish, in a child fish) instead. The result's output is "+
+			"at most the last 1000 lines; totalLines, hasEarlier and earlierOffset say what lies "+
+			"above them, as for execute-command. A slot where a command this server started is "+
+			"still running gets nothing typed and answers that it is busy, as for "+
+			"execute-command. The result's exitStatus is \"exited\" "+
 			"with the command's exitCode once it has ended, \"running\" while it runs, and "+
 			"\"unknown\" when the server cannot know, for example when the command was typed into "+
 			"a program other than the pane's shell; exitCode is null unless exitStatus is "+
@@ -573,10 +603,17 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 		// millisecond ("echo done") would have its output captured *into* the
 		// baseline — never appearing as new content, never matching the readiness
 		// pattern, and reported as a timeout despite having succeeded.
+		unlock, err := sl.claimForCommand(ctx, tgt)
+		if err != nil {
+			// Nothing was typed: an answer for the agent, as execute-command
+			// gives it, not a failure of the call.
+			return mcp.NewToolResultError(fmt.Sprintf("slot %d: %v", tgt.Slot, err)), nil
+		}
 		baseline, _ := sl.b.Capture(ctx, pane, 0, false)
 
 		sl.retitleForCommand(ctx, tgt, command)
-		echoes, err := sl.startCommand(ctx, tgt, command)
+		echoes, start, err := sl.startCommand(ctx, tgt, command)
+		unlock()
 		if err != nil {
 			return nil, fmt.Errorf("failed to send command: slot %d: %w", tgt.Slot, err)
 		}
@@ -588,7 +625,7 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 		// This is a CREATING tool, so created is non-nil, and it goes in here
 		// rather than being assigned to the result afterwards — see
 		// monitorPaneFrom, where Emit fires before this function returns.
-		result, err := monitorPaneFrom(ctx, s, sl.b, tgt, creating(tgt.Created), &baseline, echoes,
+		result, err := monitorPaneFrom(ctx, s, sl.b, tgt, creating(tgt.Created), &baseline, echoes, start,
 			sl.watchRun(tgt), mode, triggers, wait, emitter)
 		if err != nil {
 			return nil, err
@@ -784,7 +821,7 @@ func registerOpenPane(s *server.MCPServer, sl *slots) {
 		// looking at.
 		mcp.WithDescription("Get a pane to work in. A slot is one of three kinds: beside the agent, "+
 			"in the window the user is already looking at (the default); in a window of its own "+
-			"(window:true: a new window in the user's terminal session, or a new tab under herdr, "+
+			"(window:true: a new window or tab in the user's terminal session, "+
 			"named agent:N, without moving the user's focus); or isolated, where nobody can see it "+
 			"(isolated:true). With no arguments it returns helper slot 1, creating it if needed; "+
 			"slot:2, slot:3 … give further panes. Repeated calls for the same slot return the SAME "+
@@ -799,7 +836,28 @@ func registerOpenPane(s *server.MCPServer, sl *slots) {
 		windowProperty(),
 		layoutProperty(),
 		labelProperty(),
+		mcp.WithString("borrow",
+			mcp.Description("A ref from list-panes, such as \"p3\": lend that pane of the user's to this "+
+				"agent as a slot (the slot given, or the lowest free from 2). It must be at a shell "+
+				"prompt. Nothing is typed into it when it is borrowed, and close-pane gives it back "+
+				"without closing or interrupting it."),
+		),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if ref := req.GetString("borrow", ""); ref != "" {
+			for _, arg := range []string{"isolated", "window", "layout"} {
+				if _, ok := req.GetArguments()[arg]; ok {
+					return mcp.NewToolResultError(fmt.Sprintf("borrow takes a pane as it is; %s does not apply", arg)), nil
+				}
+			}
+			slot, err := sl.borrowPane(ctx, ref, req.GetInt("slot", 0))
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return jsonResult(openedPane{
+				slotResolution: slotResolution{Slot: slot, Created: creating(false)},
+				Borrowed:       true,
+			})
+		}
 		tgt, outcome, err := sl.resolveSlotWithLayout(ctx, req)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
@@ -815,6 +873,26 @@ func registerOpenPane(s *server.MCPServer, sl *slots) {
 	})
 }
 
+// trimPromptSpaces drops the spaces at the end of a prompt pattern. The screen
+// is read with each line's trailing spaces trimmed, so a prompt such as ">>> "
+// never shows its last space, and a pattern that asks for it never matches.
+// Spaces before a closing "$" go too. An escaped space is kept, since dropping
+// only the space would leave a dangling backslash, and a pattern of spaces
+// alone is left as it is.
+func trimPromptSpaces(pattern string) string {
+	body, anchor := pattern, ""
+	if strings.HasSuffix(body, "$") && !strings.HasSuffix(body, `\$`) {
+		body, anchor = body[:len(body)-1], "$"
+	}
+	for strings.HasSuffix(body, " ") && !strings.HasSuffix(body, `\ `) {
+		body = body[:len(body)-1]
+	}
+	if strings.TrimSpace(body) == "" {
+		return pattern
+	}
+	return body + anchor
+}
+
 // ---- capture-pane ----
 
 func registerCapturePane(s *server.MCPServer, sl *slots) {
@@ -825,10 +903,17 @@ func registerCapturePane(s *server.MCPServer, sl *slots) {
 			"With no slot it reads helper slot 1, the pane this agent runs commands in. Reading a "+
 			"slot that has not been opened is an error, not an empty pane."),
 		mcp.WithNumber("lines",
-			mcp.Description("Number of lines of history to include (default: pane height)"),
+			mcp.Description("Without offset: the last N lines of the pane's text, wrapped rows joined "+
+				"(at most 1000). With offset: how many rows the page covers (default and most 1000). "+
+				"Omit both for the visible screen."),
+		),
+		mcp.WithNumber("offset",
+			mcp.Description("Rows above the pane's last row where the read ends; 0 is the bottom. A read "+
+				"that leaves rows above it returns earlierOffset, the offset that reads the rows just "+
+				"above. Offset reads are plain text."),
 		),
 		mcp.WithBoolean("colors",
-			mcp.Description("Preserve ANSI color escape sequences"),
+			mcp.Description("Preserve ANSI color escape sequences (reads without offset)"),
 		),
 		slotProperty(),
 		// No readOnlyHint, deliberately, and this is the one place the reason is
@@ -853,6 +938,14 @@ func registerCapturePane(s *server.MCPServer, sl *slots) {
 		}
 		lines := req.GetInt("lines", 0)
 		colors := req.GetBool("colors", false)
+		_, paged := req.GetArguments()["offset"]
+		offset := req.GetInt("offset", 0)
+		if paged && offset < 0 {
+			return mcp.NewToolResultError("offset must be 0 or more"), nil
+		}
+		if paged || (lines > 0 && !colors) {
+			return sl.capturePage(ctx, tgt, paged, offset, lines)
+		}
 		// A full-screen program draws on the alternate screen, which keeps no
 		// history. tmux still returns the history of the screen underneath
 		// for a read that asks for lines above, so the shell's old output
@@ -865,7 +958,7 @@ func registerCapturePane(s *server.MCPServer, sl *slots) {
 				alternate, lines = true, 0
 			}
 		}
-		content, err := sl.b.Capture(ctx, tgt.Ref, lines, colors)
+		content, err := sl.b.Capture(ctx, tgt.Ref, min(lines, pageRowLimit), colors)
 		if err != nil {
 			return mcp.NewToolResultErrorFromErr("failed to capture pane", err), nil
 		}
@@ -883,6 +976,88 @@ func registerCapturePane(s *server.MCPServer, sl *slots) {
 		}
 		return res, nil
 	})
+}
+
+// captureLockWait is how long a read waits for a call already working in the
+// same pane.
+const captureLockWait = 3 * time.Second
+
+// pageContent is capture-pane's structuredContent for a read by lines or
+// offset: the text, and where it sits among the pane's rows.
+type pageContent struct {
+	Slot    int    `json:"slot"`
+	Content string `json:"content"`
+	// Offset is where the read ended, in rows above the pane's last row.
+	Offset int `json:"offset"`
+	// Rows is how many rows the returned lines cover.
+	Rows int `json:"rows"`
+	// TotalLines is how many rows the pane holds.
+	TotalLines    int  `json:"totalLines"`
+	HasEarlier    bool `json:"hasEarlier"`
+	EarlierOffset *int `json:"earlierOffset,omitempty"`
+	// PartialFirstLine is set when the first line is the end of a longer line
+	// that began above the read.
+	PartialFirstLine bool `json:"partialFirstLine,omitempty"`
+}
+
+// capturePage reads a page by rows (offset given) or the last lines (lines
+// alone), under the pane's lock, so no command typed by another call moves
+// the rows between the reads one page takes.
+func (s *slots) capturePage(ctx context.Context, tgt paneTarget, paged bool, offset, lines int) (*mcp.CallToolResult, error) {
+	if on, err := s.b.AlternateScreen(ctx, tgt.Ref); err == nil && on {
+		if paged {
+			return mcp.NewToolResultError(errOffsetAlternate.Error()), nil
+		}
+		content, err := s.b.Capture(ctx, tgt.Ref, 0, false)
+		if err != nil {
+			return mcp.NewToolResultErrorFromErr("failed to capture pane", err), nil
+		}
+		res := mcp.NewToolResultText(content)
+		res.StructuredContent = slotContent{Slot: tgt.Slot, Content: content}
+		res.Content = append(res.Content, mcp.NewTextContent(fmt.Sprintf(alternateScreenNote, tgt.Slot)))
+		return res, nil
+	}
+	lockCtx, cancel := context.WithTimeout(ctx, captureLockWait)
+	unlock, err := s.locks.lock(lockCtx, tgt.Ref)
+	cancel()
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	defer unlock()
+
+	var read captureRead
+	if paged {
+		if lines <= 0 {
+			lines = pageRowLimit
+		}
+		read, err = readPage(ctx, s.b, tgt.Ref, offset, lines)
+	} else {
+		read, err = readLastLines(ctx, s.b, tgt.Ref, min(lines, pageRowLimit))
+	}
+	if err != nil {
+		return mcp.NewToolResultErrorFromErr("failed to capture pane", err), nil
+	}
+	content := strings.Join(read.Lines, "\n")
+	pc := pageContent{Slot: tgt.Slot, Content: content, Offset: read.Offset, Rows: read.Rows,
+		TotalLines: read.Total, HasEarlier: read.hasEarlier(), PartialFirstLine: read.Partial}
+	res := mcp.NewToolResultText(content)
+	var notes []string
+	if read.Partial {
+		notes = append(notes, partialFirstLineNote)
+	}
+	if pc.HasEarlier {
+		next := read.Offset + read.Rows
+		pc.EarlierOffset = &next
+		notes = append(notes, earlierNote(next))
+	}
+	if read.Moved {
+		notes = append(notes, panePrintedNote)
+	}
+	for _, n := range notes {
+		res.Content = append(res.Content, mcp.NewTextContent(n))
+	}
+	res.StructuredContent = pc
+	return res, nil
 }
 
 // alternateScreenNote rides beside a capture that asked for history while the
@@ -975,6 +1150,9 @@ func registerWatchPane(s *server.MCPServer, sl *slots, emitter *ChannelEmitter) 
 			"fires or the timeout expires. With no slot it watches helper slot 1, which is where "+
 			"start-and-watch and execute-command run by default. Watching a slot that has not been "+
 			"opened is an error: use start-and-watch to open one and watch it in a single call. "+
+			"The result's output is at most the last 1000 lines the pane printed while it was "+
+			"watched; totalLines, hasEarlier and earlierOffset say what lies above them, and "+
+			"capture-pane at offset earlierOffset reads it. "+
 			"The result's exitStatus and exitCode are as start-and-watch describes them: they "+
 			"describe the command that the latest start-and-watch started in the slot."),
 		mcp.WithString("mode",
@@ -1072,7 +1250,8 @@ func registerListSlots(s *server.MCPServer, sl *slots) {
 	addAgenticTool(s, mcp.NewTool("list-slots",
 		mcp.WithDescription("List the helper slots this agent session has open, with what is "+
 			"running in each. origin is \"created\" for a pane this server opened and \"adopted\" "+
-			"for a shell of the user's that an earlier version took over; isolated marks the panes "+
+			"for a shell of the user's that an earlier version took over, \"borrowed\" for a pane lent with "+
+			"open-pane borrow; isolated marks the panes "+
 			"nobody can see, window the slots in a window of their own, and a slot with neither is "+
 			"beside the agent. Only this session's slots are listed: panes belonging to other "+
 			"agents or earlier sessions, and the user's own panes, are not — this is what THIS "+

@@ -6,9 +6,23 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+// processStartTime is when a process started, as wall-clock time.
+func processStartTime(pid int) (time.Time, error) {
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("sysctl kern.proc.pid %d: %w", pid, err)
+	}
+	if int(kp.Proc.P_pid) != pid || kp.Proc.P_starttime.Sec <= 0 {
+		return time.Time{}, fmt.Errorf("no start time is recorded for process %d", pid)
+	}
+	t := kp.Proc.P_starttime
+	return time.Unix(t.Sec, int64(t.Usec)*1000), nil
+}
 
 // SSLEEP is the macOS process state for interruptible sleep (waiting).
 const pStatSleep = 2

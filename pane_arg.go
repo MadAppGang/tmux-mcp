@@ -97,8 +97,8 @@ func isolatedProperty() mcp.ToolOption {
 // states the kind; the description says what omitting it means.
 func windowProperty() mcp.ToolOption {
 	return mcp.WithBoolean("window",
-		mcp.Description(`true opens the slot in a window of its own: a new window in the user's `+
-			`terminal session, or a new tab under herdr, instead of beside the agent. The user's `+
+		mcp.Description(`true opens the slot in a window of its own: a new window or tab in the user's `+
+			`terminal session, instead of beside the agent. The user's `+
 			`focus does not move. Needs a slot number. Omit it to use whichever kind of pane the `+
 			`slot already holds.`),
 	)
@@ -340,6 +340,21 @@ type execResult struct {
 	Output   string `json:"output"`
 	ExitCode int    `json:"exitCode"`
 	TimedOut bool   `json:"timedOut"`
+	outputFields
+}
+
+// outputFields say where a command's output sits in its pane: totalLines is
+// how many lines it has (null when its start was not found), hasEarlier that
+// it began above the lines returned, and earlierOffset the capture-pane offset
+// that reads the rows above them.
+type outputFields struct {
+	TotalLines    *int `json:"totalLines"`
+	HasEarlier    bool `json:"hasEarlier"`
+	EarlierOffset *int `json:"earlierOffset"`
+}
+
+func fieldsOf(w outputWindow) outputFields {
+	return outputFields{TotalLines: w.TotalLines, HasEarlier: w.HasEarlier, EarlierOffset: w.EarlierOffset}
 }
 
 // oneShotResult is the ephemeral execute-command's response, and what it OMITS
@@ -353,6 +368,9 @@ type oneShotResult struct {
 	Output   string `json:"output"`
 	ExitCode int    `json:"exitCode"`
 	TimedOut bool   `json:"timedOut"`
+	// TotalLines is how many lines the output has, null when its start was
+	// not found. The pane is gone, so there is no offset to read more from.
+	TotalLines *int `json:"totalLines"`
 }
 
 // openedPane is open-pane's response.
@@ -377,6 +395,8 @@ type openedPane struct {
 	Layout        string `json:"layout"`
 	LayoutApplied bool   `json:"layoutApplied"`
 	LayoutDetail  string `json:"layoutDetail,omitempty"`
+	// Borrowed is set when the slot is a pane of the user's, lent with borrow.
+	Borrowed bool `json:"borrowed,omitempty"`
 }
 
 // paneArgSpec declares what the calling tool implements, so that resolveSlot can

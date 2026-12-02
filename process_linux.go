@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/prometheus/procfs"
 )
@@ -148,4 +149,22 @@ func processStartValue(pid int) (string, error) {
 		return "", fmt.Errorf("read proc stat %d: %w", pid, err)
 	}
 	return strconv.FormatUint(stat.Starttime, 10), nil
+}
+
+// processStartTime is when a process started, as wall-clock time: its start
+// in clock ticks after boot, added to the boot time.
+func processStartTime(pid int) (time.Time, error) {
+	proc, err := procfs.NewProc(pid)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("open proc %d: %w", pid, err)
+	}
+	stat, err := proc.Stat()
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read proc stat %d: %w", pid, err)
+	}
+	secs, err := stat.StartTime()
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read the start time of %d: %w", pid, err)
+	}
+	return time.Unix(0, int64(secs*float64(time.Second))), nil
 }

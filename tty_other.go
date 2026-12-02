@@ -12,7 +12,7 @@ const ttyProbeSupported = false
 
 var errTTYUnsupported = errors.New("tty inspection is unsupported on this platform")
 
-func ttyInputState(string) (bool, int, error) { return false, 0, errTTYUnsupported }
+func ttyInputState(string) (ttyModes, error) { return ttyModes{}, errTTYUnsupported }
 
 func ttyOfPID(int) (string, error) { return "", errTTYUnsupported }
 

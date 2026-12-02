@@ -202,7 +202,7 @@ func (r *herdrRegistry) validFrom(snapshot func() (map[string]string, error)) ([
 				continue
 			}
 			kept = append(kept, e)
-			if e.Owner == ownerAgent || e.Owner == ownerAcquired {
+			if e.Owner == ownerAgent || e.Owner == ownerAcquired || e.Owner == ownerBorrowed {
 				confirmed = append(confirmed, e)
 			}
 		}

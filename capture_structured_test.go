@@ -22,7 +22,19 @@ func captureAssertStructuredText(t *testing.T, result callToolResult, tool strin
 	}
 	body := result.text(t, tool)
 	want := map[string]any{"slot": float64(slot), "content": body}
-	if !reflect.DeepEqual(result.StructuredContent, want) {
+	got := result.StructuredContent
+	if tool == "capture-pane" {
+		// A read by lines also says where the lines sit among the pane's rows.
+		got = map[string]any{}
+		for k, v := range result.StructuredContent {
+			switch k {
+			case "offset", "rows", "totalLines", "hasEarlier", "earlierOffset", "partialFirstLine":
+			default:
+				got[k] = v
+			}
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("%s structuredContent=%#v, want exactly %#v (text must match byte for byte)",
 			tool, result.StructuredContent, want)
 	}

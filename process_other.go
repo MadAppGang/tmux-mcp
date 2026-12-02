@@ -2,7 +2,15 @@
 
 package main
 
-import "context"
+import (
+	"context"
+	"time"
+)
+
+// processStartTime is unimplemented off Linux and macOS.
+func processStartTime(_ int) (time.Time, error) {
+	return time.Time{}, errStartUnsupported
+}
 
 // fillPaneState is a no-op stub for platforms that are neither Linux nor macOS.
 // WaitingForInput is always false (safe default).

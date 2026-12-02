@@ -21,14 +21,15 @@ import (
 // a request that carries one has to be REFUSED rather than ignored — because an
 // ignored paneId resolves to slot 1, and on close-pane that kills it.
 
-// theThirteenTools is the whole agentic surface, and the list is written out
+// theFourteenTools is the whole agentic surface, and the list is written out
 // rather than counted so that adding a tool is a deliberate edit here as well as
 // in the registration. A surface a consumer pins is a surface that must not grow
 // by accident.
-var theThirteenTools = []string{
+var theFourteenTools = []string{
 	"capture-pane",
 	"close-pane",
 	"execute-command",
+	"list-panes",
 	"list-slots",
 	"notify",
 	"open-pane",
@@ -102,7 +103,7 @@ func idPropertiesIn(node any) []string {
 	return found
 }
 
-// TestSchemaHasNoIdProperties is the surface itself: exactly thirteen tools, and
+// TestSchemaHasNoIdProperties is the surface itself: exactly fourteen tools, and
 // not one of them declares an argument that names a pane, window or session.
 //
 // The schema is where an agent LEARNS what it may send, so a property here is
@@ -115,18 +116,18 @@ func TestSchemaHasNoIdProperties(t *testing.T) {
 	c := newMCPClient(t)
 	schemas := toolSchemas(t, c)
 
-	for _, want := range theThirteenTools {
+	for _, want := range theFourteenTools {
 		if _, ok := schemas[want]; !ok {
 			t.Errorf("%s is missing from tools/list", want)
 		}
 	}
 	for got := range schemas {
-		if !containsString(theThirteenTools, got) {
-			t.Errorf("%s is registered and is not one of the thirteen tools", got)
+		if !containsString(theFourteenTools, got) {
+			t.Errorf("%s is registered and is not one of the fourteen tools", got)
 		}
 	}
-	if len(schemas) != len(theThirteenTools) {
-		t.Errorf("tools/list holds %d tools, want exactly %d", len(schemas), len(theThirteenTools))
+	if len(schemas) != len(theFourteenTools) {
+		t.Errorf("tools/list holds %d tools, want exactly %d", len(schemas), len(theFourteenTools))
 	}
 
 	for name, schema := range schemas {
@@ -378,7 +379,7 @@ func argsFor(tool string, retired string) map[string]any {
 // nobody can see — gets a visible one beside the user. Both are the failure the
 // refusal makes impossible.
 //
-// All thirteen tools and all four keys, because the rule lives in one wrapper
+// All fourteen tools and all four keys, because the rule lives in one wrapper
 // and a wrapper is only as good as the number of registrations that go through
 // it. close-pane, list-slots and notify are in the table for a specific reason:
 // none of them resolves a slot, so a check placed inside the resolver would miss
@@ -403,7 +404,7 @@ func TestRetiredArgumentsAreRejected(t *testing.T) {
 			"a slot number",
 	}
 
-	for _, tool := range theThirteenTools {
+	for _, tool := range theFourteenTools {
 		for _, retired := range retiredArguments {
 			res := callTool(t, c, tool, argsFor(tool, retired))
 			if !res.IsError {
@@ -1104,7 +1105,7 @@ const startAndWatchExitSentence = "exitStatus and exitCode describe the command 
 	"or about input sent with send-keys."
 
 // TestStartAndWatchContract: pattern is optional, command is required, and the
-// description states what the exit fields describe and that the command runs
+// description states what the exit fields describe and when the command runs
 // in a subshell.
 func TestStartAndWatchContract(t *testing.T) {
 	if testing.Short() {
@@ -1142,9 +1143,10 @@ func TestStartAndWatchContract(t *testing.T) {
 		}
 	}
 
-	// A start-and-watch with no pattern ends on its triggers.
+	// A start-and-watch with no pattern ends on its triggers. exit runs in the
+	// slot's own shell and ends the slot with it.
 	w := watch(t, c, "start-and-watch", map[string]any{"command": "exit 5", "isolated": true, "slot": 9, "timeout": 20})
-	requireExited(t, w, 5)
+	requireShellEnded(t, w, 5)
 	c.callToolJSON(t, "close-pane", map[string]any{"slot": 9}, &[]closedPane{})
 }
 

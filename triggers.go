@@ -153,13 +153,24 @@ func buildTrigger(name string, b Backend) *Trigger {
 		return &Trigger{
 			Name: "exit",
 			Check: func(_ context.Context, s *MonitorState) (bool, string) {
+				if s.PaneState == nil || !s.PaneState.IsAlive {
+					// A command that ended the slot's shell, as exit does, left
+					// its status in the shell's exit hook; the pane may be gone
+					// already, and its state unreadable.
+					if code, ok := s.Run.shellExitStatus(); ok {
+						return true, fmt.Sprintf("the command exited with code %d", code)
+					}
+				}
 				if s.PaneState == nil {
 					return false, ""
 				}
 				if !s.PaneState.IsAlive {
 					return true, "the pane's process exited"
 				}
-				if code, ok := s.Run.trackedExit(s.PaneState); ok {
+				if code, known, ok := s.Run.trackedExit(s.PaneState); ok {
+					if !known {
+						return true, "the command ended; its exit code could not be read"
+					}
 					return true, fmt.Sprintf("the command exited with code %d", code)
 				}
 				return false, ""
@@ -296,7 +307,100 @@ type WatchResult struct {
 	Timeout        int  `json:"timeout"`
 	TimeoutClamped bool `json:"timeoutClamped"`
 
+	// The output's window in the pane, as execute-command gives it: output is
+	// at most the last bottomRowLimit rows, and these say what lies above.
+	outputFields
+
 	PaneState *PaneState `json:"paneState,omitempty"` // final process state
+
+	// Notes go out beside the JSON as text, as execute-command's do.
+	Notes []string `json:"-"`
+}
+
+// watchStart is the bottom of a pane read as a watch began, which the
+// watch's output is cut against when it returns. typed is the line the watch
+// typed to start its command, "" for a watch that typed nothing.
+type watchStart struct {
+	before []string
+	typed  string
+}
+
+// readWatchStart reads the bottom of a pane for a watch about to begin; nil
+// when it cannot be read.
+func readWatchStart(ctx context.Context, b Backend, pane paneRef, typed string) *watchStart {
+	read, err := b.BottomLines(ctx, pane)
+	if err != nil {
+		return nil
+	}
+	return &watchStart{before: read.Lines, typed: typed}
+}
+
+// watchOutput is what a watch returns as its output: the lines after the
+// command line, or after the pane's bottom as the watch began, read from the
+// pane now, at most its last bottomRowLimit rows. echoes are dropped from the
+// front. When the watch typed a command and the pane ends at the shell's
+// prompt again, the prompt's lines are dropped from the end.
+//
+// It answers false when the start cannot be placed in the pane: a full-screen
+// program, a pane that was cleared, or a read that failed. The screen
+// differences the watch collected stand then, without a window.
+func watchOutput(ctx context.Context, b Backend, pane paneRef, start *watchStart, echoes []string, state *PaneState) (outputCut, bool) {
+	if start == nil {
+		return outputCut{}, false
+	}
+	if on, err := b.AlternateScreen(ctx, pane); err != nil || on {
+		return outputCut{}, false
+	}
+	now, err := b.BottomLines(ctx, pane)
+	if err != nil {
+		return outputCut{}, false
+	}
+	// A shell back in front draws its prompt a moment after the command's
+	// end is known; the read waits for it, so the prompt's rows are counted
+	// in the offset it gives.
+	atShell := start.typed != "" && shellInForeground(state)
+	for settleBy := time.Now().Add(promptSettle); atShell && !endsWithPrompt(start.before, now.Lines) &&
+		time.Now().Before(settleBy); {
+		if !sleepCtx(ctx, execPollInterval) {
+			break
+		}
+		if again, err := b.BottomLines(ctx, pane); err == nil {
+			now = again
+		}
+	}
+	var cut outputCut
+	if start.typed != "" {
+		cut = cutOutput(start.before, now, start.typed)
+	} else {
+		cut = cutSince(start.before, now)
+	}
+	if cut.Cleared {
+		return outputCut{}, false
+	}
+	drop := 0
+	if atShell && endsWithPrompt(start.before, cut.Lines) && len(cut.Lines) >= cut.PromptLines {
+		drop = cut.PromptLines
+		cut.Lines = cut.Lines[:len(cut.Lines)-drop]
+	}
+	// A start above the read is read again by row, ending above the prompt,
+	// so the lines and the offset above them touch.
+	cut = exactCut(ctx, b, pane, cut, drop, start.before, start.typed)
+	if !cut.Earlier {
+		cut.Lines = dropEcho(cut.Lines, echoes)
+	}
+	return cut, true
+}
+
+// endsWithPrompt reports whether lines end with the prompt that ended before:
+// the last line starts as before's last line does, up to the first run of
+// three spaces, which is where a right prompt starts.
+func endsWithPrompt(before, lines []string) bool {
+	if len(before) == 0 || len(lines) == 0 {
+		return false
+	}
+	head, _, _ := strings.Cut(before[len(before)-1], "   ")
+	head = strings.TrimRight(head, " ")
+	return head != "" && strings.HasPrefix(lines[len(lines)-1], head)
 }
 
 // dropEcho removes the shell's echo of a command we just typed from the front of
@@ -419,7 +523,8 @@ func monitorPane(
 	run *runWatch,
 ) (*WatchResult, error) {
 	// created is nil: this is watch-pane's entry point, and watch-pane reads.
-	return monitorPaneFrom(ctx, s, b, tgt, nil, nil, nil, run, mode, triggers, wait, emitter)
+	start := readWatchStart(ctx, b, tgt.Ref, "")
+	return monitorPaneFrom(ctx, s, b, tgt, nil, nil, nil, start, run, mode, triggers, wait, emitter)
 }
 
 // monitorPaneFrom polls at mode.PollInterval, checks all triggers each tick,
@@ -462,6 +567,7 @@ func monitorPaneFrom(
 	created *bool,
 	baseline *string,
 	echoes []string,
+	bottom *watchStart,
 	run *runWatch,
 	mode NotificationMode,
 	triggers []Trigger,
@@ -522,6 +628,20 @@ func monitorPaneFrom(
 			Timeout:        wait.Seconds,
 			TimeoutClamped: wait.Clamped,
 			PaneState:      paneState,
+		}
+		if run.endedShell() {
+			// The pane is gone with its shell; the exit hook's snapshot holds
+			// what the command printed.
+			if cut, ok := run.shellExitOutput(bottom, echoes); ok {
+				result.Output = cut.text()
+				result.outputFields = fieldsOf(cut.window())
+				result.Notes = append(result.Notes, cut.notes()...)
+			}
+			result.Notes = append(result.Notes, shellExitedNote)
+		} else if cut, ok := watchOutput(ctx, b, pane, bottom, echoes, paneState); ok {
+			result.Output = cut.text()
+			result.outputFields = fieldsOf(cut.window())
+			result.Notes = append(result.Notes, cut.notes()...)
 		}
 		emitter.Emit(ctx, result)
 		return result

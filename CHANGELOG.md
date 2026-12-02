@@ -5,6 +5,193 @@ All notable changes to tmux-mcp are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] — 2026-12-02
+
+Fourteen tools: the thirteen of 2.3.0, unchanged in name, plus `list-panes`. New optional
+arguments and new response fields; no argument or field was removed. The 2.3.0 contract
+fields keep their meaning: `exitStatus` (`"exited"`, `"running"`, `"unknown"`),
+`exitCode`, `timeoutClamped`, and slot ownership.
+
+### Added
+
+- **The pane shows only the command you sent.** `execute-command`, `start-and-watch` and
+  the one-shot `execute-command` form (`isolated: true` with no slot) type the command as
+  it is, then Enter. The 2.3.0 wrapper line (`printf '' > /tmp/tmux-mcp-….start; { ( trap
+  … ) … } | tee …`) and the `. /tmp/tmux-mcp-r-…/run` line with its `$ <command>` marker
+  are gone from slots the server starts. The server reads the output from the pane
+  itself. It returns as soon as the command ends, with `exitCode` (`execute-command`) or
+  `exitStatus` and `exitCode` (`start-and-watch`, `watch-pane`). While the command runs,
+  `capture-pane` reads its output at any time. This works in zsh, bash (3.2 included) and
+  fish. `run-in-repl` already typed its input as it is, and still does.
+  - A prompt hook reports each command's end. It reaches a pane through the environment
+    the server starts the pane with: `ZDOTDIR` for zsh, `PROMPT_COMMAND` for bash,
+    `XDG_DATA_DIRS` for fish. The user's own rc still runs in full, and the hook counts
+    the pane as ready only at the first prompt, after that rc. In zsh and bash the rc
+    runs before the hook installs; in fish the hook file is read before
+    `config.fish`.
+  - A pane the server did not start has no hook. There the exit code comes from the
+    shell's history when it holds a finished record of the command (see *Exit codes from
+    history* below). Otherwise `start-and-watch` reports `exitStatus: "unknown"` with
+    `exitCode: null`, and `execute-command` returns `exitCode: -1` with its unreadable
+    note.
+  - The 2.3.0 wrapper stays as the last fallback: for a multi-line command, a heredoc, a
+    line that ends in a backslash, a line the shell would not parse, and a shell without
+    the hook (one that is not zsh, bash or fish, or whose hook did not install).
+- **`list-panes`, the fourteenth tool.** It lists every pane in the agent's own window or
+  tab, top to bottom, then left to right. Each entry has:
+  - `ref`: a name such as `"p3"`. It names that pane for the server's lifetime and is
+    never reused. A pane whose process changes gets a new ref.
+  - `role`: `self` (the agent's own pane), `slot` (one of this session's slots),
+    `other-agent-slot` or `user`.
+  - `slot` and `kind` (`beside`, `window`, `isolated`, `borrowed`) for this session's
+    slots.
+  - `state`: `idle` (its shell at a prompt), `running` or `agent`.
+  - `command`: the foreground program. `agent`: the coding agent running there, when
+    one is.
+  - `cwd`: the working directory.
+  - `screen`: the visible text. `screen: false` leaves it out.
+
+  No multiplexer pane id appears. Outside a terminal pane the call fails with
+  `list-panes needs the agent to run inside a terminal pane`.
+- **`open-pane` takes `borrow: "pN"`.** It lends a user's pane from `list-panes` to this
+  session as a slot: the `slot` given, or the lowest free slot from 2. The result carries
+  `borrowed: true`. Nothing is typed into the pane, and its title stays the user's. The
+  checks run again at borrow time. A borrow is refused when the pane is:
+  - the agent's own pane (`pane pN is this agent's own pane`);
+  - another agent's slot (`pane pN belongs to another agent`);
+  - already one of this session's slots (`pane pN is already slot N`);
+  - running an agent (`pane pN is running an agent (…); only a pane at a shell prompt can
+    be borrowed`);
+  - busy (`pane pN is running …; borrow it when it is back at a prompt`).
+
+  An unknown ref, a pane no longer in the window, or a pane whose process changed gives
+  `pane pN is gone; call list-panes again`. A taken slot gives `slot N is already open;
+  close it first or borrow into another slot`. `isolated`, `window` and `layout` are
+  refused beside `borrow` with `borrow takes a pane as it is; <name> does not apply`.
+- **A new owner kind, `borrowed`.** `list-slots` reports such a slot with
+  `origin: "borrowed"`. `origin: "adopted"` keeps its 2.3.0 meaning: a shell an older
+  version took over. A borrowed pane is never killed, never sent C-c and never swept,
+  on either multiplexer. `close-pane`, for its slot or for `"all"`, releases it with
+  `action: "released"`: the marks are cleared and no key is sent. When the server
+  restarts, it leaves the pane as it is.
+- **`capture-pane` reads long output by page.** The unit is the line: rows the terminal
+  wrapped are joined, on both multiplexers.
+  - `lines: N` alone returns the last N lines (at most 1000).
+  - `offset: N` returns a page of `lines` rows (default and at most 1000) that ends N
+    rows above the pane's last row; 0 is the bottom. Offsets count rows. When a page
+    starts inside a wrapped line, `partialFirstLine` is `true`, with a note.
+  - Both forms add `offset`, `rows`, `totalLines` (the rows the pane holds),
+    `hasEarlier` and, when there is more above, `earlierOffset` to `structuredContent`,
+    with the note `earlier lines: capture-pane offset=N`. When the pane printed during
+    the read, the note `the pane printed while it was read; offsets may have moved`
+    comes too.
+  - Offset reads are plain text; `colors` applies only without `offset`. An offset read
+    of a full-screen program is refused, and a negative offset is refused with `offset
+    must be 0 or more`.
+- **Command results say where the output sits.** `execute-command` returns at most the
+  last 1000 lines of output, whichever way the command ran, the wrapper fallback
+  included, with `totalLines` (the whole output's line count while its
+  command line is in the pane's history, `null` once it is not),
+  `hasEarlier` and `earlierOffset`. When the output began above those lines, the note
+  `earlier lines: capture-pane offset=N` names the read for the rest. The one-shot form
+  adds `totalLines` only, since its pane is gone. `start-and-watch` and `watch-pane`
+  carry the same three fields and the same note, over what the pane printed during the
+  watch.
+
+### Changed
+
+- **Commands run in the slot's own shell.** In a slot the server started, `cd`,
+  `export`, `set -e`, `trap` and background jobs act on the slot's shell and last into
+  later commands. This reverses 2.3.0, where `start-and-watch` ran its command in a
+  subshell. `exit` ends the slot's shell: the result reports `exitStatus: "exited"` with
+  the code and the note `the pane's shell exited when the command ended, so the pane is
+  gone; the next call into this slot opens a new one`. A command on the wrapper path
+  still runs in a subshell (under fish, in a child `fish`).
+- **History expansion is off in slots the server starts.** bash and zsh leave a `!`
+  in a command as it is. zsh spelling correction is off too, and
+  `PROMPT_EOL_MARK` is empty.
+- **`PAGER=cat` and `GIT_PAGER=cat` in slots the server starts.** A user who types
+  `git log` in a visible slot gets no pager there.
+- **`capture-pane` `lines: N` means the last N lines.** Wrapped rows are joined, and
+  blank rows at the bottom are dropped. The result is identical on tmux and herdr. In
+  2.3.0, tmux returned N history rows plus the whole screen, and herdr returned N − 1
+  rows.
+- **`send-keys` `enter: true` confirms past autosuggestions and transient prompts.** The
+  input row may lose what the line editor drew after the typed text, such as a
+  zsh-autosuggestions suggestion or a transient right prompt. That no longer turns a
+  line that ran into `submit: "unconfirmed"`.
+- **`run-in-repl` ignores trailing spaces in `promptPattern`.** The screen is read with
+  each line's trailing spaces trimmed, so `">>> "` now matches. An escaped space is kept.
+- **A second call into a busy slot types nothing.** `execute-command` and
+  `start-and-watch` wait for the call already working in the slot. When their own wait
+  ends first, they answer `the slot is busy with another call, and nothing was typed;
+  try again`. `capture-pane` waits up to 3 seconds for the same lock.
+- **A call into a slot still running this server's earlier command types nothing.** When
+  a command `execute-command` left running at its timeout, or the command the latest
+  `start-and-watch` started, still runs, `execute-command` and `start-and-watch` answer
+  `the slot is busy: an earlier command is still running in it, and nothing was typed;
+  wait for it to end with watch-pane, or interrupt it with send-keys`. In 2.3.0 the new
+  command was typed into the running one's input. Neither tool renames a window slot
+  for a call it refuses.
+- **`execute-command` types the bare command into a program in front of the shell.** In a
+  slot whose foreground is a program the user or the agent started some other way, such
+  as ssh or a REPL, the command goes in as it is, as that program's input, never wrapped.
+  The output is what the pane printed until it stopped changing for 500 ms; `exitCode` is
+  -1, with the note `the command was typed into the program running in the slot, not into
+  its shell, so there is no exit code; the output is what the slot printed until it
+  stopped changing`. 2.3.0 typed its wrapper line there. `start-and-watch` types the bare
+  command there, as in 2.3.0.
+- **Isolated slots no longer inherit `HERDR` variables or an outer `TMUX`.** The isolated
+  server's global environment loses every variable with `HERDR` in its name, whatever its
+  prefix (`HERDR_ENV`, `_HERDR_CONT_OWNER`), and any inherited `TMUX` and
+  `TMUX_PANE` before each isolated session is created. A tool started in an isolated
+  slot used to take the agent's pane as its own. tmux still sets `TMUX` and `TMUX_PANE`
+  for each isolated pane, to that pane.
+
+### Limits
+
+- **tmux history.** Panes the server spawns on its isolated server keep 200000 lines of
+  history. Window and beside slots in the user's session keep that session's
+  `history-limit` (2000 by default) on tmux 3.8, where a pane follows its session's
+  value for as long as it lives.
+- **herdr history.** herdr's scrollback is server-wide: `[advanced]
+  scrollback_limit_bytes`, 10 MB by default. That held about 19 000 rows of short lines
+  when measured (`seq 1 60000` left 19 225–19 528 rows). Pages are read from any row
+  without scrolling the user's view, at about 85 ms per 1000-row page (measured, the
+  whole `capture-pane` call).
+- **Output over the history limit.** When a command prints more than the pane keeps,
+  the result says so: `the command printed more than the pane's history keeps; the
+  first N rows of its output are gone` on tmux 3.8 and later, where the count is known,
+  and `…; the start of its output is gone` on older tmux and on herdr, where it is not.
+- **Exit codes from history.** In a pane the server did not start, such as a borrowed
+  pane, the exit code comes from the shell's history database (Atuin) when the pane's
+  shell records into it, and `atuin` and `sqlite3` are on the server's `PATH`. The
+  shell must be zsh, bash or fish, at its prompt. The command counts as ended when the
+  shell is back in the foreground. The server then waits up to 1500 ms for the finished
+  record. Measured under load, the record took at most 1.05 s (median 35–210 ms). When
+  no record arrives in that time, `start-and-watch` reports `exitStatus: "unknown"` with
+  `exitCode: null` and the detail `the command ended; its exit code could not be read`;
+  `execute-command` returns `exitCode: -1` with its unreadable note. Without these
+  tools, such a pane takes the wrapper path.
+
+### Fixed
+
+- **A command was typed into a question a shell asked before its first prompt.** A
+  startup file that asks with `read -q`, as zsh's `compinit` does when it finds
+  completion directories others can write, holds the terminal out of canonical mode the
+  way a line editor does. The server took it for a prompt, and the first key it typed
+  answered the question. A line editor turns echo off and a key read leaves it on, and
+  the server now tells them apart by that. It types nothing into such a shell. A new
+  slot whose shell is still asking when the wait runs out is closed, and the call fails
+  with `the shell did not become ready to read input, so nothing was typed; it is
+  waiting for a key press, …`.
+- **`capture-pane` `lines` was one line short on herdr.** `lines: 5` returned 4 lines.
+- **`run-in-repl` with `promptPattern: ">>> "` timed out.** The trailing space never
+  matched the trimmed screen.
+- **`send-keys` answered `"unconfirmed"` on a herdr window slot although the line ran.**
+  The cause was an autosuggestion drawn after the typed text, and, on a herdr beside
+  slot, a suggestion that wrapped onto the row below.
+
 ## [2.3.0] — 2026-12-02
 
 Same thirteen tools. New optional arguments and new response fields; no argument or field

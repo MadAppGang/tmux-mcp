@@ -55,6 +55,38 @@ func installSlowZshrc(t *testing.T) {
 	t.Cleanup(func() { _ = os.Remove(rc) })
 }
 
+// TestStartupQuestionGetsNothingTyped is a shell whose startup files ask a
+// question with `read -q` before the first prompt, as compinit does when it
+// finds insecure directories. The tty is out of canonical mode while it asks,
+// as it is at a line editor, but echo is on. Nothing may be typed into it:
+// the first key would answer the question and the rest would run as a
+// command nobody asked for. The call fails, saying nothing was typed, and the
+// question never gets an answer.
+//
+// REGRESSION: a slot whose rc asked a question with read -q looked like a shell at its line editor, so the command was typed into the question and its first key answered it
+func TestStartupQuestionGetsNothingTyped(t *testing.T) {
+	answer := filepath.Join(t.TempDir(), "answer")
+	installZshrc(t, `read -q "?Ignore insecure directories and continue [y] or abort compinit [n]? "`+"\n"+
+		"print -r -- \"answered $REPLY\" > "+shellQuote(answer)+"\n")
+	c, _ := agentPaneFixture(t)
+
+	res := callTool(t, c, "execute-command", map[string]any{
+		"slot": 2, "command": "echo typed-into-a-question", "timeoutSeconds": 5,
+	})
+	text := res.text(t, "execute-command")
+	if !res.IsError || !strings.Contains(text, "nothing was typed") {
+		t.Errorf("execute-command into a slot whose shell asks a question at startup answered %v: %s; "+
+			"want an error saying nothing was typed", map[bool]string{true: "an error", false: "a result"}[res.IsError], text)
+	}
+	if res.IsError && !strings.Contains(text, "key press") {
+		t.Errorf("the error does not say the shell is waiting for a key press: %s", text)
+	}
+	time.Sleep(time.Second)
+	if data, err := os.ReadFile(answer); err == nil {
+		t.Errorf("the startup question was answered, so keys were typed into it: %q", strings.TrimSpace(string(data)))
+	}
+}
+
 // waitForFile polls for a file until the budget runs out, and reports whether
 // it appeared.
 func waitForFile(path string, budget time.Duration) bool {
