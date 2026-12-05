@@ -5,6 +5,35 @@ All notable changes to tmux-mcp are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.2] — 2026-12-06
+
+### Fixed
+
+- **A new slot could show the wrapper line instead of the command.** Rarely, on a new
+  slot, the server read the shell's input state at the moment it was not yet settled:
+  bytes still queued, a probe that did not answer, or a moment out of the line editor.
+  The call then fell back to the 2.3.0 wrapper line
+  (`printf '' > /tmp/tmux-mcp-….start; …`), which the pane showed. `execute-command` and
+  `start-and-watch` now read the input state again until it settles, inside the call's
+  time. If it has not settled when that time runs out, the call fails with `the shell
+  did not become ready to read input, so nothing was typed`, and nothing is typed.
+- Four cases still run a command inside the wrapper, because the command cannot be typed
+  as it is there. In the first two, an `execute-command` result carries a note that says
+  why:
+  - **The slot's shell hook is not installed**, for example because a startup file
+    replaces the prompt hook. The note is `the slot's shell hook is not installed, so the
+    command ran inside a wrapper the pane shows; check that the shell's startup files do
+    not replace the prompt hook`.
+  - **The shell reads input in canonical mode.** This means its line editor is off: either
+    it was started without one, or it reads in canonical mode for 150 ms in a row, as it
+    also does while a `read` waits. The note is `the slot's shell is reading input with
+    its line editor off, or with a read waiting, so the command ran inside a wrapper the
+    pane shows; switch the line editor back on to have commands typed as they are`.
+  - **The server cannot read the pane's terminal state at all** for 3 seconds. This is the
+    same budget the readiness check gives such a pane.
+  - **A command that is not one line that parses:** several lines, a heredoc, a trailing
+    backslash, or a line the shell rejects.
+
 ## [2.4.1] — 2026-12-06
 
 ### Fixed

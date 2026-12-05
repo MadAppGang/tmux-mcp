@@ -2539,9 +2539,11 @@ const (
 // (execBare); no wrapper is ever typed into a program that is not a shell.
 //
 // A pane spawned with the prompt hook, whose shell is at its line editor, gets
-// the command typed as it is, and the hook reports its end (execHooked).
-// Everything else goes to execWithoutHook, which today is the wrapper this
-// comment describes from here on.
+// the command typed as it is, and the hook reports its end (execHooked); see
+// hookable for how long its input state is given to settle. In such a pane a
+// hook that is not installed, or a shell reading in canonical mode, sends the
+// command to the wrapper with a note that says why. Everything else goes to
+// execWithoutHook, which is the wrapper this comment describes from here on.
 //
 // The command is wrapped so that it marks its own start, tees its output to a
 // file and writes its exit status to another (see wrapCommand), and completion
@@ -2589,14 +2591,41 @@ func (s *slots) execLocked(ctx context.Context, pane paneRef, command string) (*
 			return nil, err
 		}
 	}
-	if hs, pid, ok := s.hookable(ctx, pane, command); ok {
+	hs, pid, route, err := s.hookable(ctx, pane, command)
+	if err != nil {
+		return nil, err
+	}
+	switch route {
+	case routeTypedBare:
 		return s.execHooked(ctx, pane, hs, pid, command)
+	case routeHookMissing, routeEditorOff:
+		outcome, err := s.execWithoutHook(ctx, pane, command)
+		if err == nil && outcome != nil {
+			note := hookMissingNote
+			if route == routeEditorOff {
+				note = editorOffNote
+			}
+			outcome.Notes = append(outcome.Notes, note)
+		}
+		return outcome, err
 	}
 	if key, ok := s.recordable(ctx, pane, command); ok {
 		return s.execRecorded(ctx, pane, key, command)
 	}
 	return s.execWithoutHook(ctx, pane, command)
 }
+
+// hookMissingNote rides beside the result of a command in a slot spawned with
+// the prompt hook whose shell never installed it.
+const hookMissingNote = "the slot's shell hook is not installed, so the command ran inside a wrapper the pane shows; " +
+	"check that the shell's startup files do not replace the prompt hook"
+
+// editorOffNote rides beside the result of a command in a slot spawned with
+// the prompt hook whose shell reads input in canonical mode: its line editor
+// is off, or a `read` is waiting, and the two look the same from outside.
+const editorOffNote = "the slot's shell is reading input with its line editor off, or with a read waiting, " +
+	"so the command ran inside a wrapper the pane shows; " +
+	"switch the line editor back on to have commands typed as they are"
 
 // programSettle is how long the screen of a program typed into must stay
 // unchanged for execBare to take its answer as complete.
