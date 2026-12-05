@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ---- What a command printed, read back from the pane ----
@@ -260,10 +262,51 @@ func cutOutput(before []string, after bottomRead, command string) outputCut {
 	if i, m, ok := locateCommand(before, lines, command); ok {
 		return outputCut{Lines: lines[i+1:], PromptLines: m}
 	}
+	if len(before) == 0 && !after.full() {
+		if i, ok := firstCommandLine(lines, command); ok {
+			return outputCut{Lines: lines[i+1:], PromptLines: 1}
+		}
+	}
 	if after.full() {
 		return outputCut{Lines: lines, Earlier: true, PromptLines: 1, EarlierOffset: after.Rows}
 	}
 	return outputCut{Lines: lines, Cleared: true, PromptLines: 1}
+}
+
+// firstCommandLine finds the command line in a read that reached the top of
+// the history of a pane that showed nothing before the command was typed.
+// Every line above it was drawn since that read, by the prompt or by anything
+// the shell printed while starting, such as a greeting, and any of those may
+// hold the command's text. The command line is the prompt followed by the
+// typed command, so only a line that ends with the command, as a word of its
+// own after the space that closes the prompt, is taken, and the first such
+// line, since output that repeats the command comes after it. A path line
+// such as ~/tools does not end with the command ls.
+func firstCommandLine(lines []string, command string) (index int, found bool) {
+	cmd := strings.TrimSpace(command)
+	if cmd == "" {
+		return 0, false
+	}
+	for i, line := range lines {
+		if endsWithCommand(line, cmd) {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// endsWithCommand reports whether line ends with cmd standing on its own: the
+// whole line, or cmd after whitespace.
+func endsWithCommand(line, cmd string) bool {
+	rest, ok := strings.CutSuffix(line, cmd)
+	if !ok {
+		return false
+	}
+	if rest == "" {
+		return true
+	}
+	r, _ := utf8.DecodeLastRuneInString(rest)
+	return unicode.IsSpace(r)
 }
 
 // locateEnd finds where an earlier read of a pane ends in a later read of it:
