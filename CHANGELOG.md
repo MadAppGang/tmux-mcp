@@ -5,6 +5,20 @@ All notable changes to tmux-mcp are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A command's output on a new slot could start with the prompt and the command line.**
+  When a new slot's shell had not drawn its first prompt by the time the command was
+  typed, as fish sometimes had not, the pane read before typing was empty. The server
+  then could not find the command line and took the pane for cleared: `output` held the
+  prompt and the command (`false` returned `user@host ~> false`), `totalLines` was
+  `null`, and the note `the start of the output is no longer in the pane's history`
+  followed. The server now finds the command line in such a pane as its first line that
+  ends with the command. The note still follows when the command line really is gone
+  from the history.
+
 ## [2.4.0] — 2026-12-02
 
 Fourteen tools: the thirteen of 2.3.0, unchanged in name, plus `list-panes`. New optional
