@@ -10,31 +10,119 @@ import (
 // has ended, for the output of a command that timed out.
 const hookedReadTimeout = 2 * time.Second
 
-// hookable reports whether a command can be typed as it is into a pane, with
-// the prompt hook reporting its end: the pane was spawned with the hook, its
-// own shell is at its line editor with nothing queued, the hook of that very
-// shell has installed itself, and the command is one line that parses.
+// hookRoute is the path hookable chooses for a command.
+type hookRoute int
+
+const (
+	// routeTypedBare: the command is typed as it is and the hook reports it.
+	routeTypedBare hookRoute = iota
+	// routeNotHooked: the pane was not spawned with the hook, or its own shell
+	// is not the one in front.
+	routeNotHooked
+	// routeNotBare: the command is not one line that parses, so it cannot be
+	// typed as it is.
+	routeNotBare
+	// routeHookMissing: the shell's hook never installed itself.
+	routeHookMissing
+	// routeEditorOff: the shell reads input in canonical mode, with its line
+	// editor off or a `read` waiting.
+	routeEditorOff
+)
+
+// canonicalSettle is how long every sample of a shell must show a canonical
+// prompt read before its line editor counts as switched off. A shell at its
+// editor can read as canonical for a moment while it redraws, so one sample
+// is not enough.
+const canonicalSettle = 150 * time.Millisecond
+
+// hookable chooses how a command goes into a pane: typed as it is, with the
+// prompt hook reporting its end, or through the wrapper.
 //
-// A canonical read does not count as the line editor. A shell in the
-// foreground that is not editing is running something of its own, such as a
-// builtin loop or `read`, and a command typed then would be its input.
-func (s *slots) hookable(ctx context.Context, pane paneRef, command string) (*hookSlot, int, bool) {
+// A command is typed as it is when the pane was spawned with the hook, its own
+// shell is at its line editor with nothing queued, the hook of that very shell
+// has installed itself, and the command is one line that parses. A pane
+// spawned without the hook, or with another program or shell in front, gets
+// routeNotHooked.
+//
+// The input state is sampled again and again until it settles, inside the
+// call's deadline: right after a prompt is drawn a sample can show bytes
+// still queued, a probe that did not answer, or a moment out of the editor.
+// Three cases keep the wrapper: a hook that is not installed
+// (routeHookMissing), a shell reading in canonical mode (routeEditorOff, see
+// below), and a command that cannot be typed bare (routeNotBare). A probe
+// that answers on no sample for opaqueBudget says nothing about the input
+// either way, so the pane takes the path of a slot without the hook
+// (routeNotHooked); one sample that answers starts that count again. A state
+// that has not settled when the deadline comes fails with errShellNotReady,
+// and nothing is typed.
+//
+// A canonical read never counts as the line editor, so a command is never
+// typed bare into one. A shell that reads in canonical mode on every sample
+// for canonicalSettle, or that was started without its editor, gets
+// routeEditorOff: the wrapper, which a shell with its editor off runs as its
+// next line. A shell waiting in a canonical `read` looks the same from
+// outside, and its read takes the wrapper as input, which is why the note for
+// this route names both. A canonical read shorter than canonicalSettle is a
+// shell redrawing on its way back to the editor, and is sampled again.
+func (s *slots) hookable(ctx context.Context, pane paneRef, command string) (*hookSlot, int, hookRoute, error) {
 	hs := s.integ.slotFor(pane)
-	if hs == nil || !typedBareSafe(command) {
-		return nil, 0, false
+	if hs == nil {
+		return nil, 0, routeNotHooked, nil
 	}
-	state, err := s.b.Foreground(ctx, pane)
-	if err != nil || state == nil || !state.IsAlive || state.PanePID <= 0 ||
-		state.ForegroundPID != state.PanePID {
-		return nil, 0, false
+	if !typedBareSafe(command) {
+		return nil, 0, routeNotBare, nil
 	}
-	if !state.InputKnown || !state.LineEditing || state.PendingInput != 0 {
-		return nil, 0, false
+	var canonicalSince, opaqueSince time.Time
+	for {
+		state, err := s.b.Foreground(ctx, pane)
+		if err != nil && ctx.Err() != nil {
+			// The deadline, not the pane, ended the sample.
+			return nil, 0, routeNotHooked, errShellNotReady
+		}
+		if err != nil || state == nil || !state.IsAlive || state.PanePID <= 0 ||
+			state.ForegroundPID != state.PanePID {
+			return nil, 0, routeNotHooked, nil
+		}
+		if state.InputKnown && state.LineEditing && state.PendingInput == 0 {
+			if !hs.awaitReady(ctx, state.PanePID) {
+				if ctx.Err() != nil {
+					return nil, 0, routeNotHooked, errShellNotReady
+				}
+				return nil, 0, routeHookMissing, nil
+			}
+			if !syntaxOK(ctx, hs, command) {
+				if ctx.Err() != nil {
+					return nil, 0, routeNotHooked, errShellNotReady
+				}
+				return nil, 0, routeNotBare, nil
+			}
+			return hs, state.PanePID, routeTypedBare, nil
+		}
+		if state.InputKnown {
+			opaqueSince = time.Time{}
+		} else if opaqueSince.IsZero() {
+			opaqueSince = time.Now()
+		} else if time.Since(opaqueSince) >= opaqueBudget {
+			return nil, 0, routeNotHooked, nil
+		}
+		canonical := state.InputKnown && !state.LineEditing && state.PendingInput == 0 &&
+			(state.ReadingTTY || state.EditorOff)
+		switch {
+		case canonical && state.EditorOff:
+			return nil, 0, routeEditorOff, nil
+		case canonical:
+			if canonicalSince.IsZero() {
+				canonicalSince = time.Now()
+			} else if time.Since(canonicalSince) >= canonicalSettle {
+				return nil, 0, routeEditorOff, nil
+			}
+		default:
+			canonicalSince = time.Time{}
+		}
+		if !sleepCtx(ctx, execPollInterval) {
+			return nil, 0, routeNotHooked, errShellNotReady
+		}
 	}
-	if !hs.awaitReady(ctx, state.PanePID) || !syntaxOK(ctx, hs, command) {
-		return nil, 0, false
-	}
-	return hs, state.PanePID, true
 }
 
 // execHooked types the command as it is and waits for the prompt hook to

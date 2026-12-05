@@ -486,6 +486,21 @@ func (w *runWatch) report(ctx context.Context, b Backend, pane paneRef) (string,
 
 // ---- Starting the command ----
 
+// hookedFor is hookable for a command started in the background: the slot's
+// hook slot when the command is typed as it is, and false for every other
+// path. Input that does not settle fails with errShellNotReady, and nothing is
+// typed. A context with no deadline is given shellReadyTimeout; an earlier
+// deadline wins.
+func (s *slots) hookedFor(ctx context.Context, pane paneRef, command string) (*hookSlot, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, shellReadyTimeout)
+	defer cancel()
+	hs, _, route, err := s.hookable(ctx, pane, command)
+	if err != nil {
+		return nil, false, err
+	}
+	return hs, route == routeTypedBare, nil
+}
+
 // startCommand types command into the slot and returns the echoes the monitor
 // drops, and the bottom of the pane read just before the line was typed, which
 // the watch's output is cut against.
@@ -497,11 +512,17 @@ func (w *runWatch) report(ctx context.Context, b Backend, pane paneRef) (string,
 // the shell goes. In a shell the server did not start that records its
 // commands (see recordable), the command is typed as it is and its row in the
 // history is the record. Every other slot takes startWrapped, which types a
-// program in front of the shell, such as ssh or a REPL, the bare command.
+// program in front of the shell, such as ssh or a REPL, the bare command. A
+// hooked slot whose input does not settle in time fails with errShellNotReady
+// and nothing is typed.
 //
 // The caller holds the pane's lock (see claimForCommand).
 func (s *slots) startCommand(ctx context.Context, tgt paneTarget, command string) ([]string, *watchStart, error) {
-	if hs, _, ok := s.hookable(ctx, tgt.Ref, command); ok {
+	hs, ok, err := s.hookedFor(ctx, tgt.Ref, command)
+	if err != nil {
+		return nil, nil, err
+	}
+	if ok {
 		if token, err := newToken(); err == nil && hs.arm(token, false) == nil {
 			start := readWatchStart(ctx, s.b, tgt.Ref, command)
 			rec := s.runs.installHooked(tgt.Slot, hs, token)
