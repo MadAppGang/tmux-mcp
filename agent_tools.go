@@ -522,7 +522,17 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 			"with the command's exitCode once it has ended, \"running\" while it runs, and "+
 			"\"unknown\" when the server cannot know, for example when the command was typed into "+
 			"a program other than the pane's shell; exitCode is null unless exitStatus is "+
-			"\"exited\", and it is never a guessed 0. exitStatus and exitCode describe the command "+
+			"\"exited\", and it is never a guessed 0. With the event \"exit\", \"unknown\" means that "+
+			"the watch is over and no exit code could be read; detail says whether the shell is at "+
+			"its prompt, the command ended or the pane is gone. When the status is missing and the "+
+			"prompt is not recognised, the watch runs to its timeout, and detail then says that the "+
+			"status is missing or unreadable. A terminal multiplexer that does not answer does not "+
+			"end the watch; a timeout's detail says so when there was no answer at the end. "+
+			"A command that reads a line under a prompt that looks "+
+			"like the shell's (the same last word, and the same first word when the last one is "+
+			"only a sign) is reported as a shell at its prompt while it still waits; once the read "+
+			"is answered, a later watch-pane can still give the command's code. "+
+			"exitStatus and exitCode describe the command "+
 			"that the latest start-and-watch started in the slot; they say nothing about a command "+
 			"the user typed later, or about input sent with send-keys."),
 		mcp.WithString("command",
@@ -595,7 +605,7 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 			})
 		}
 		// Append additional triggers.
-		triggers = append(triggers, parseTriggers(triggerSpec, sl.b)...)
+		triggers = append(triggers, parseTriggers(triggerSpec)...)
 
 		// Snapshot the pane BEFORE sending, and hand that baseline to the
 		// monitor. If the monitor took its own baseline it would do so after the
@@ -609,7 +619,11 @@ func registerStartAndWatch(s *server.MCPServer, sl *slots, emitter *ChannelEmitt
 			// gives it, not a failure of the call.
 			return mcp.NewToolResultError(fmt.Sprintf("slot %d: %v", tgt.Slot, err)), nil
 		}
-		baseline, _ := sl.b.Capture(ctx, pane, 0, false)
+		baseline, err := (&watchBackend{Backend: sl.b}).Capture(ctx, pane, 0, false)
+		if errors.Is(err, errNoAnswer) {
+			unlock()
+			return mcp.NewToolResultError(fmt.Sprintf("slot %d: %v, so nothing was typed", tgt.Slot, err)), nil
+		}
 
 		sl.retitleForCommand(ctx, tgt, command)
 		echoes, start, err := sl.startCommand(ctx, tgt, command)
@@ -1168,11 +1182,6 @@ func registerWatchPane(s *server.MCPServer, sl *slots, emitter *ChannelEmitter) 
 		slotProperty(),
 		// No readOnlyHint: see capture-pane.
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		tgt, err := sl.resolveSlot(ctx, req, paneArgSpec{NoCreate: true})
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-
 		modeName := req.GetString("mode", "medium")
 		triggerSpec := req.GetString("triggers", "")
 		wait, err := parseWatchWait(req, "timeout", 60)
@@ -1180,8 +1189,21 @@ func registerWatchPane(s *server.MCPServer, sl *slots, emitter *ChannelEmitter) 
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 
+		// A multiplexer that hangs must not hold the call before it has begun
+		// to watch, nor the lock that every lookup of a slot takes. The limit is
+		// the same whatever the watch's own timeout is.
+		findCtx, cancel := lookContext(ctx, lookLimit)
+		tgt, err := sl.resolveSlot(findCtx, req, paneArgSpec{NoCreate: true})
+		if err != nil && ctx.Err() == nil && findCtx.Err() != nil {
+			err = errNoAnswer
+		}
+		cancel()
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+
 		mode := resolveMode(modeName)
-		triggers := parseTriggers(triggerSpec, sl.b)
+		triggers := parseTriggers(triggerSpec)
 
 		// created is nil: this is a READING tool, and a field that is
 		// structurally always false would teach the model that a read might

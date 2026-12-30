@@ -691,6 +691,30 @@ A watch that ends on `timeout` while the command still runs says `running`. Call
 ends. When the status is unknown because another command started in the slot during the
 watch, the detail ends with `another command was started in the slot`.
 
+An `exit` event with `exitStatus: "unknown"` means the watch is over and no exit code could
+be read. The detail says what the server saw:
+
+| Detail | What it means |
+|---|---|
+| `the shell is at its prompt; the command's exit code could not be read` | The shell was back at its prompt for 2 seconds and no status came. The command has most likely ended; if it has not, a later `watch-pane` can still give the code |
+| `the command ended; its exit code could not be read` | A status was written and holds no readable number, or the shell's history has no usable record of the command |
+| `the pane is gone; the command's exit code could not be read` | For 2 seconds the multiplexer said that the pane does not exist, as after `exec` or a killed shell. When the multiplexer does not answer, the pane counts as gone only once its shell's process has ended |
+| `the pane is gone` | The same for a pane in which no command is tracked, or whose slot was closed during the watch |
+| `the pane's process exited` | The pane's process is over, and no exit code was left |
+
+A multiplexer that does not answer, or that hangs, does not end a watch: the watch goes on, and
+gives the code once the multiplexer is back. While it watches, no single look at the pane takes
+longer than 10 seconds, so a watch on a multiplexer that hangs still ends close to its timeout.
+A multiplexer that hangs just as the output is read back, at the very end of a watch, can still
+hold the call until it answers. When the last look before the timeout got no answer, the timeout
+detail adds `; the terminal multiplexer did not answer`. That says nothing about the command, and
+a later `watch-pane` can still give its code.
+
+Two limits:
+
+- When the status is missing and the prompt is not recognised, for example because the command changed it, or because it ends with an empty line, the watch runs to its timeout, and the detail adds `; the command's exit status is missing or unreadable, so it may have ended or may be waiting for input`.
+- A command that reads a line under a prompt that looks like the shell's (the same last word, and the same first word when the last one is only a sign) is reported as a shell at its prompt while it still waits. Numbers count as equal, since a prompt can hold a clock, and the status fish's own prompt adds after a failure is left out. On herdr, which reports no cursor, a read with no prompt of its own counts too when the output above it ends with such a line. Once the read is answered, a later `watch-pane` can still give the command's code.
+
 In a slot the server started, `start-and-watch` types the bare command and the prompt
 hook reports its status ([How commands run](#how-commands-run)). `cd` and `export` persist,
 and `exit` ends the slot. On the wrapper path the server types one short line that sources
@@ -797,7 +821,7 @@ comma-separated string in the `triggers` parameter.
 
 | Trigger | Fires when |
 |---|---|
-| `exit` | The command `start-and-watch` started ends (detail `the command exited with code N`), or the pane's process exits (`the pane's process exited`) |
+| `exit` | The command `start-and-watch` started ends (detail `the command exited with code N`), its shell is back at the prompt with no exit status, or the pane's process exits (`the pane's process exited`) or its pane is gone. [Without a code](#watch-results-and-exit-status), the detail says why |
 | `shell` | Terminal foreground command returns to an interactive shell |
 | `user_input` | OS kernel reports the foreground process is blocked reading from the tty |
 | `error` | New output matches `error:`, `error `, `fatal`, `panic`, `exception` or `failed` in any case, or the word `FAIL` |
@@ -820,8 +844,8 @@ says `running`:
 ```
 
 The `exit` trigger fires on a command's end only for a command `start-and-watch` started.
-When the status is `unknown` for one of the reasons above, use `shell` to stop when the
-pane's shell is back in the foreground.
+When the status is `unknown` for one of the reasons above, other than an `exec` over the
+shell, use `shell` to stop when the pane's shell is back in the foreground.
 
 Watch a build, stop on error or after 10 seconds of silence:
 
@@ -1236,6 +1260,7 @@ go test ./...          # full suite (tmux must be running)
 | `pane_arg.go` | The shared `slot`/`isolated` argument parser, the retired-argument rejection, and the response types |
 | `channel.go` | Channel mode: `ChannelEmitter`, notifications, instructions |
 | `triggers.go` | `NotificationMode`, `Trigger`, `monitorPane` loop, `parseTriggers`, `WatchResult` |
+| `watch_backend.go` | The time limit of every look a watch takes at its pane |
 | `screenshot.go` | xterm.js rendering for `screenshot-pane` |
 | `process.go` | `PaneState` struct, `GetPaneState` (OS dispatch) |
 | `tty_darwin.go`, `tty_linux.go`, `tty_other.go` | Terminal line-discipline probe: whether the line editor is reading, and how many typed bytes are still unread |
@@ -1264,6 +1289,8 @@ go test ./...          # full suite (tmux must be running)
 | `session_test.go`, `session_slots_test.go` | Session ownership: a nested agent, a new session in the same pane, a reconnect, records from older servers, the herdr owners file |
 | `window_slots_test.go` | Window slots under tmux and herdr: focus, fixed kind, titles and literal names, closing beside a user pane, the grid ignoring them |
 | `exit_status_test.go`, `tracked_run_test.go` | `exitStatus` and `exitCode` per slot kind and shell, the wrapper's limits, stale and replaced records, the run-directory cleanup |
+| `lost_status_test.go` | A status that is absent, forbidden or senseless, or whose pane is gone, ends the watch with a detail that says so; late codes, long commands, waiting reads and a multiplexer out of reach are not taken for one |
+| `watch_look_test.go` | A watch on a multiplexer that hangs ends close to its timeout, one slow look ends nothing, a cut-off look leaves no process behind, and the cursor's row is read by itself |
 | `send_submit_test.go`, `send_submit_fresh_test.go` | `submit` values, a scrolled pane, no tty probe, a continuation prompt, a fresh pane never reported as "not run" |
 | `wait_cap_test.go` | The 1500-second cap, the clamp notes and refusals, `run-in-repl`'s deadline on read errors, progress only with a token |
 | `capture_screens_test.go` | A full-screen program's capture with `lines`, and herdr captures while a pane prints |

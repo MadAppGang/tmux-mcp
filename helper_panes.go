@@ -2955,7 +2955,8 @@ const (
 	exitPending exitRead = iota
 	// exitWritten: a whole line holding a number.
 	exitWritten
-	// exitUnreadable: a whole line that is not a number.
+	// exitUnreadable: a whole line that is not a number, or a file that was
+	// written and may not be opened.
 	exitUnreadable
 )
 

@@ -981,7 +981,7 @@ func (b *herdrBackend) shellPID(ctx context.Context, pane string) (int, error) {
 		// keep the error as it is.
 		var he *herdrError
 		if errors.As(err, &he) && he.Code == "server_not_running" {
-			return 0, errPaneGone
+			return 0, errServerGone
 		}
 		return 0, err
 	}

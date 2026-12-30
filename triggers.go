@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -68,7 +69,19 @@ type MonitorState struct {
 	LastProgressTime time.Time
 	// PaneState is the most recently fetched OS-level process state.
 	PaneState *PaneState
-	// InitialCmd is the foreground command recorded at monitor startup.
+	// ShellPID is the pane's own process, as the latest look that showed one
+	// gave it; 0 before that.
+	ShellPID int
+	// GoneSince is since when every read of that state has shown the pane gone;
+	// zero when the latest one did not.
+	GoneSince time.Time
+	// NoAnswer is set when the latest read of that state got no answer from the
+	// multiplexer, which says nothing about the pane.
+	NoAnswer bool
+	// Unseen is set when the latest capture was cut off, so what the pane printed
+	// since the one before is not known.
+	Unseen bool
+	// InitialCmd is the foreground command the first look showed.
 	InitialCmd string
 	// LastOutputTime is when we last saw new output (for idle detection).
 	LastOutputTime time.Time
@@ -79,6 +92,34 @@ type MonitorState struct {
 	// Run is the slot's record of the command start-and-watch last started, as
 	// it was when monitoring began. It may be nil.
 	Run *runWatch
+}
+
+// readPane reads the pane's process state for the triggers.
+//
+// The pane is gone when the multiplexer says that it does not exist. No answer
+// is no such news: a server that is out of reach for a while comes back with its
+// panes. But a server also ends with its last pane, and then nobody is left to
+// answer, so the pane is gone too once its own process is.
+func (s *MonitorState) readPane(ctx context.Context) *PaneState {
+	state, err := s.Backend.Foreground(ctx, s.Target.Ref)
+	s.PaneState = state
+	if state != nil && state.PanePID > 0 {
+		s.ShellPID = state.PanePID
+	}
+	if state != nil && s.InitialCmd == "" {
+		s.InitialCmd = state.ForegroundCmd
+	}
+	s.NoAnswer = err != nil && (!errors.Is(err, errPaneGone) || errors.Is(err, errServerGone))
+	gone := err != nil && !s.NoAnswer
+	if s.NoAnswer && s.ShellPID > 0 {
+		gone = !processIsRunning(s.ShellPID)
+	}
+	if !gone {
+		s.GoneSince = time.Time{}
+	} else if s.GoneSince.IsZero() {
+		s.GoneSince = time.Now()
+	}
+	return state
 }
 
 // Trigger defines a named condition that, when true, terminates monitoring.
@@ -92,16 +133,17 @@ type Trigger struct {
 // parseTriggers converts a comma-separated list of trigger names into Trigger
 // slices. Supported names:
 //
-//	exit         — the tracked command exited, or the pane's process did
+//	exit         — the tracked command exited, its shell is back at the prompt
+//	               with no status, or the pane's process exited or is gone
 //	shell        — foreground command reverted to a shell
 //	idle:N       — no new output for N seconds
 //	user_input   — native OS detection: process waiting for terminal input
 //	error        — common error pattern in new output
 //	bell         — tmux window bell flag set
 //	pattern:X    — custom regex X matches a new output line
-func parseTriggers(spec string, b Backend) []Trigger {
+func parseTriggers(spec string) []Trigger {
 	if spec == "" {
-		return defaultTriggers(b)
+		return defaultTriggers()
 	}
 	var ts []Trigger
 	for _, part := range strings.Split(spec, ",") {
@@ -109,7 +151,7 @@ func parseTriggers(spec string, b Backend) []Trigger {
 		if part == "" {
 			continue
 		}
-		t := buildTrigger(part, b)
+		t := buildTrigger(part)
 		if t != nil {
 			ts = append(ts, *t)
 		}
@@ -118,10 +160,10 @@ func parseTriggers(spec string, b Backend) []Trigger {
 }
 
 // defaultTriggers returns the default trigger set for watch-pane.
-func defaultTriggers(b Backend) []Trigger {
+func defaultTriggers() []Trigger {
 	var ts []Trigger
 	for _, name := range []string{"exit", "user_input", "error"} {
-		t := buildTrigger(name, b)
+		t := buildTrigger(name)
 		if t != nil {
 			ts = append(ts, *t)
 		}
@@ -147,33 +189,28 @@ var shellNames = map[string]bool{
 var errorRe = regexp.MustCompile(`(?i:error[: ]|fatal|panic|exception|failed)|\bFAIL\b`)
 
 // buildTrigger constructs a Trigger for the given name string.
-func buildTrigger(name string, b Backend) *Trigger {
+func buildTrigger(name string) *Trigger {
 	switch {
 	case name == "exit":
 		return &Trigger{
 			Name: "exit",
-			Check: func(_ context.Context, s *MonitorState) (bool, string) {
+			Check: func(ctx context.Context, s *MonitorState) (bool, string) {
 				if s.PaneState == nil || !s.PaneState.IsAlive {
 					// A command that ended the slot's shell, as exit does, left
 					// its status in the shell's exit hook; the pane may be gone
 					// already, and its state unreadable.
 					if code, ok := s.Run.shellExitStatus(); ok {
-						return true, fmt.Sprintf("the command exited with code %d", code)
+						return true, exitedDetail(code)
 					}
 				}
-				if s.PaneState == nil {
-					return false, ""
+				if !s.GoneSince.IsZero() && time.Since(s.GoneSince) >= exitStatusGrace {
+					return true, s.Run.goneExit()
 				}
-				if !s.PaneState.IsAlive {
+				if s.PaneState != nil && !s.PaneState.IsAlive {
 					return true, "the pane's process exited"
 				}
-				if code, known, ok := s.Run.trackedExit(s.PaneState); ok {
-					if !known {
-						return true, "the command ended; its exit code could not be read"
-					}
-					return true, fmt.Sprintf("the command exited with code %d", code)
-				}
-				return false, ""
+				detail, ended := s.Run.trackedExit(ctx, s.Backend, s.Target.Ref, s.PaneState)
+				return ended, detail
 			},
 		}
 
@@ -205,7 +242,7 @@ func buildTrigger(name string, b Backend) *Trigger {
 		return &Trigger{
 			Name: name,
 			Check: func(_ context.Context, s *MonitorState) (bool, string) {
-				if s.LastOutputTime.IsZero() {
+				if s.LastOutputTime.IsZero() || s.Unseen {
 					return false, ""
 				}
 				quiescent := time.Since(s.LastOutputTime)
@@ -250,7 +287,7 @@ func buildTrigger(name string, b Backend) *Trigger {
 				// A failed read is not a quiet pane, but it is not a reason to
 				// abort a watch either: the trigger reports "no bell" and the
 				// next poll asks again, which is what this has always done.
-				rang, err := b.Bell(ctx, s.Target.Ref)
+				rang, err := s.Backend.Bell(ctx, s.Target.Ref)
 				if err != nil || !rang {
 					return false, ""
 				}
@@ -323,16 +360,24 @@ type WatchResult struct {
 type watchStart struct {
 	before []string
 	typed  string
+	// shellPID is the pane's own process, known here because a command can end
+	// it before the watch first looks; 0 when it could not be read.
+	shellPID int
 }
 
 // readWatchStart reads the bottom of a pane for a watch about to begin; nil
 // when it cannot be read.
 func readWatchStart(ctx context.Context, b Backend, pane paneRef, typed string) *watchStart {
+	b = &watchBackend{Backend: b}
 	read, err := b.BottomLines(ctx, pane)
 	if err != nil {
 		return nil
 	}
-	return &watchStart{before: read.Lines, typed: typed}
+	start := &watchStart{before: read.Lines, typed: typed}
+	if state, err := b.Foreground(ctx, pane); err == nil && state != nil {
+		start.shellPID = state.PanePID
+	}
+	return start
 }
 
 // watchOutput is what a watch returns as its output: the lines after the
@@ -483,7 +528,11 @@ type watchWait struct {
 	Clamped   bool              // Requested was above maxWaitSeconds
 	Requested int               // what the caller asked for; 0 when it asked for nothing
 	Token     mcp.ProgressToken // nil: the caller asked for no progress notifications
+	Began     time.Time         // when the wait began; zero: as the monitoring does
 }
+
+// end is when the wait is over.
+func (w watchWait) end() time.Time { return w.Began.Add(time.Duration(w.Seconds) * time.Second) }
 
 // timedOutDetail is the detail of a timeout event.
 func (w watchWait) timedOutDetail() string {
@@ -523,7 +572,8 @@ func monitorPane(
 	run *runWatch,
 ) (*WatchResult, error) {
 	// created is nil: this is watch-pane's entry point, and watch-pane reads.
-	start := readWatchStart(ctx, b, tgt.Ref, "")
+	wait.Began = time.Now()
+	start := readWatchStart(ctx, &watchBackend{Backend: b, end: wait.end()}, tgt.Ref, "")
 	return monitorPaneFrom(ctx, s, b, tgt, nil, nil, nil, start, run, mode, triggers, wait, emitter)
 }
 
@@ -562,7 +612,7 @@ func monitorPane(
 func monitorPaneFrom(
 	ctx context.Context,
 	s *server.MCPServer,
-	b Backend,
+	backend Backend,
 	tgt paneTarget,
 	created *bool,
 	baseline *string,
@@ -575,29 +625,39 @@ func monitorPaneFrom(
 	emitter *ChannelEmitter,
 ) (*WatchResult, error) {
 	pane := tgt.Ref
-	start := time.Now()
+	if wait.Began.IsZero() {
+		wait.Began = time.Now()
+	}
+	start := wait.Began
 	timeout := time.Duration(wait.Seconds) * time.Second
+	b := &watchBackend{Backend: backend, end: wait.end()}
 
 	// Only surface content newer than the baseline. Prefer the caller's, which
 	// predates their command; fall back to capturing one now.
 	var base string
+	noBase := false
 	if baseline != nil {
 		base = *baseline
 	} else {
-		base, _ = pollCapture(ctx, b, pane)
+		var err error
+		base, err = pollCapture(ctx, b, pane)
+		noBase = errors.Is(err, errNoAnswer)
 	}
 
 	// Fetch initial process state to record the starting command.
 	initialState, _ := b.Foreground(ctx, pane)
-	initialCmd := ""
+	initialCmd, shellPID := "", 0
 	if initialState != nil {
-		initialCmd = initialState.ForegroundCmd
+		initialCmd, shellPID = initialState.ForegroundCmd, initialState.PanePID
+	} else if bottom != nil {
+		shellPID = bottom.shellPID
 	}
 
 	ms := &MonitorState{
 		Target:           tgt,
 		Baseline:         base,
 		InitialCmd:       initialCmd,
+		ShellPID:         shellPID,
 		LastProgressTime: start,
 		LastOutputTime:   start,
 		Start:            start,
@@ -609,7 +669,17 @@ func monitorPaneFrom(
 	// below goes through it, so no result leaves without its slot, created and
 	// exit status set.
 	finish := func(event, detail string, paneState *PaneState) *WatchResult {
-		status, code, replaced := run.report(ctx, b, pane)
+		b.startResult()
+		status, code, replaced, missing := run.report(ctx, b, pane)
+		switch {
+		case code != nil && run.noCode:
+			// The code came after the trigger had given up on it.
+			detail = exitedDetail(*code)
+		case missing && event == "timeout":
+			detail = strings.TrimSuffix(detail, ".") + timeoutNoStatusDetail
+		case ms.NoAnswer && event == "timeout":
+			detail = strings.TrimSuffix(detail, ".") + timeoutNoAnswerDetail
+		}
 		if replaced {
 			if detail != "" {
 				detail += "; "
@@ -658,18 +728,19 @@ func monitorPaneFrom(
 		case <-ticker.C:
 			elapsed := time.Since(start)
 			if elapsed >= timeout {
-				paneState, _ := b.Foreground(ctx, pane)
+				b.startResult()
+				paneState := ms.readPane(ctx)
 				return finish("timeout", wait.timedOutDetail(), paneState), nil
 			}
 
 			// Capture current pane content.
 			current, err := pollCapture(ctx, b, pane)
+			ms.Unseen = errors.Is(err, errNoAnswer)
 			if err != nil {
 				// CapturePane fails when the pane has been destroyed (e.g.
 				// after shell exit). Still fetch pane state so the "exit"
 				// trigger can fire.
-				paneState, _ := b.Foreground(ctx, pane)
-				ms.PaneState = paneState
+				paneState := ms.readPane(ctx)
 				for _, trig := range triggers {
 					fired, detail := trig.Check(ctx, ms)
 					if fired {
@@ -679,6 +750,11 @@ func monitorPaneFrom(
 				continue
 			}
 			ms.Current = current
+			if noBase {
+				// The first look got no answer, so what is on the screen now
+				// is what the watch starts from.
+				base, noBase = current, false
+			}
 
 			// newContent is everything new since the baseline; delta is the part
 			// of it that appeared since the previous poll.
@@ -730,8 +806,7 @@ func monitorPaneFrom(
 			}
 
 			// Fetch process state for native triggers.
-			paneState, _ := b.Foreground(ctx, pane)
-			ms.PaneState = paneState
+			paneState := ms.readPane(ctx)
 
 			// Update new-line count since last progress report.
 			ms.NewLineCount += len(nonEmpty)
