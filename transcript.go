@@ -27,6 +27,10 @@ const bottomRowLimit = 1000
 type bottomRead struct {
 	Lines []string
 	Rows  int
+	// CursorBlank is set when the cursor is on a blank row, or may be since it
+	// moved during the read, so the last of Lines is not the cursor's. A backend
+	// that reports no cursor leaves it false.
+	CursorBlank bool
 }
 
 // full reports whether the read stopped at its row limit rather than at the

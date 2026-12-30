@@ -5,6 +5,46 @@ All notable changes to tmux-mcp are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A watch with the `exit` trigger ran to its timeout when the command's exit status was
+  lost.** The status file was missing, could not be opened or held no number, or the
+  command replaced or killed the slot's shell. `start-and-watch` and `watch-pane` now end
+  with the event `exit`, `exitStatus: "unknown"` and `exitCode: null`, and the detail says
+  what the server saw:
+  - `the shell is at its prompt; the command's exit code could not be read`, once the
+    shell has been back at its prompt for 2 seconds with no status. A command that still
+    waits in a read under a prompt that looks like the shell's gets this answer too, and a
+    later `watch-pane` can give its code once the read is answered;
+  - `the command ended; its exit code could not be read`, when a status was written and is
+    not readable;
+  - `the pane is gone; the command's exit code could not be read`, once the multiplexer has
+    said for 2 seconds that the pane does not exist, or has not answered while the pane's
+    shell has ended. A watch on a pane with no tracked command ends then too, with `the
+    pane is gone`.
+- **A timeout can say that the status is missing.** When the shell waits for input at the
+  deadline and the command has no readable status, the timeout detail adds `; the
+  command's exit status is missing or unreadable, so it may have ended or may be waiting
+  for input`. This is what a watch gives when the command changed the prompt, so that the
+  server does not recognise it.
+- **A watch on a multiplexer that hangs ran past its timeout**, for as long as the
+  multiplexer hung. While it watches, no single look at the pane takes longer than 10
+  seconds now, and the watch ends close to its timeout. A multiplexer that hangs just as
+  the output is read back, at the very end of a watch, can still hold the call until it
+  answers. When the multiplexer already hangs before the watch begins, `watch-pane`
+  fails with `the terminal multiplexer did not answer`. `start-and-watch` does so when it
+  hangs right before the command is typed, and types nothing.
+- **A timeout says when the multiplexer did not answer.** A watch goes on while the
+  multiplexer is out of reach. When the last look before the timeout got no answer, the
+  detail adds `; the terminal multiplexer did not answer`.
+- Closing a slot during a watch gave the detail `another command was started in the slot`,
+  although none was. The detail now says so only when one was.
+- A code from the shell's history that arrived just after the `exit` trigger had given up
+  came with the detail `the command ended; its exit code could not be read`. The detail
+  now names the code.
+
 ## [2.4.2] — 2026-12-06
 
 ### Fixed

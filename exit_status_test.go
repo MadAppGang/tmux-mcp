@@ -43,10 +43,16 @@ func (w watchJSON) code() string {
 func watch(t *testing.T, c *mcpClient, tool string, args map[string]any) watchJSON {
 	t.Helper()
 	res := callTool(t, c, tool, args)
-	text := res.text(t, tool)
 	if res.IsError {
-		t.Fatalf("%s %v failed: %s", tool, args, text)
+		t.Fatalf("%s %v failed: %s", tool, args, res.text(t, tool))
 	}
+	return decodeWatch(t, tool, res)
+}
+
+// decodeWatch decodes the result of a watching tool that did not fail.
+func decodeWatch(t *testing.T, tool string, res callToolResult) watchJSON {
+	t.Helper()
+	text := res.text(t, tool)
 	var out watchJSON
 	if err := json.Unmarshal([]byte(text), &out); err != nil {
 		t.Fatalf("decode %s result: %v\n%s", tool, err, text)
@@ -406,4 +412,28 @@ func TestWrapperFilesRemoved(t *testing.T) {
 	if left := runDirs(t, c); len(left) != 0 {
 		t.Fatalf("run directories %v are still there after close-pane", left)
 	}
+}
+
+// TestForbiddenStatusWhileReadWaits: in a hooked slot a status file that may
+// not be opened does not show whose it is, so a command that waits for a line
+// beside one is not taken for ended. fish runs its read in the shell itself, in
+// the same line editor as its prompt. The command removes the file after that,
+// since the hook writes over a file in place, and its code then arrives.
+func TestForbiddenStatusWhileReadWaits(t *testing.T) {
+	t.Parallel()
+	skipAsRoot(t)
+	const timeout = 6
+	s := hookedLostSlot(t, "fish")
+	w, _ := s.start(t, "touch {dir}/done; chmod 000 {dir}/done; read -P 'Your name: ' x; rm -f {dir}/done; touch {ran}; sh -c 'exit 3'", timeout)
+	if left := s.statusLeft(t); left != "forbidden" {
+		t.Fatalf("the status file is %q while the read waits, want forbidden", left)
+	}
+	if _, err := os.Stat(s.ran); err == nil {
+		t.Fatal("the read returned without input, so it was not waiting")
+	}
+	requireUnknown(t, w)
+	requireTimedOut(t, w, fmt.Sprintf("Timed out after %ds", timeout)+noStatusTimeout)
+
+	s.send(t, "answer", true)
+	requireExited(t, watch(t, s.c, "watch-pane", map[string]any{"slot": s.n, "timeout": lostTimeout, "triggers": "exit"}), 3)
 }

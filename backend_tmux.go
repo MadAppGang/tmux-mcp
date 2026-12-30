@@ -60,6 +60,12 @@ type CreatedPane struct {
 // has — instead of the adapter naming the pane.
 var errPaneGone = errors.New("the pane is gone")
 
+// errServerGone is the errPaneGone of a multiplexer that is not there to answer:
+// no server, or none at its socket. Its panes count as gone, but the same is
+// seen while a server that still runs is out of reach, so a caller that can wait
+// tells the two apart.
+var errServerGone = fmt.Errorf("%w", errPaneGone)
+
 // headlessSocket is the tmux socket every isolated pane lives on: a second tmux
 // server, with no client attached and no window anyone can see.
 //
@@ -352,20 +358,32 @@ func (t *tmuxClient) run(ctx context.Context, args ...string) (string, error) {
 // runWithSocket executes a tmux command, routing it to the given socket.
 // An empty socket uses the default tmux server.
 func (t *tmuxClient) runWithSocket(ctx context.Context, socket string, args ...string) (string, error) {
+	out, err := t.rawOutput(ctx, socket, args...)
+	return strings.TrimRight(out, "\n"), err
+}
+
+// rawOutput is runWithSocket with the newlines at the end of the output kept.
+func (t *tmuxClient) rawOutput(ctx context.Context, socket string, args ...string) (string, error) {
 	full := append(socketArgs(socket), args...)
 	cmd := exec.CommandContext(ctx, "tmux", full...)
+	cmd.WaitDelay = outputDelay(ctx)
 	out, err := cmd.Output()
+	if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil {
+		// The client ended well and wrote all it had; only the server is late
+		// to let go of the output.
+		err = nil
+	}
 	if err != nil {
 		detail := ""
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			detail = scrubIDs(strings.TrimSpace(string(exitErr.Stderr)))
 		}
 		if tmuxSaysGone(detail) {
-			return "", goneError{multiplexerError(err, detail)}
+			return "", goneError{error: multiplexerError(err, detail), noPane: tmuxSaysNoPane(detail)}
 		}
 		return "", multiplexerError(err, detail)
 	}
-	return strings.TrimRight(string(out), "\n"), nil
+	return string(out), nil
 }
 
 // multiplexerRefused opens every failed multiplexer call a caller can see.
@@ -400,8 +418,12 @@ func multiplexerError(err error, detail string) error {
 // text is unchanged.
 var errTmuxGone = errors.New("the pane or its server no longer exists")
 
-// goneError is a tmux error that also carries errTmuxGone.
-type goneError struct{ error }
+// goneError is a tmux error that also carries errTmuxGone. noPane is set when a
+// server answered that it has no such pane.
+type goneError struct {
+	error
+	noPane bool
+}
 
 func (g goneError) Unwrap() []error { return []error{g.error, errTmuxGone} }
 
@@ -415,7 +437,18 @@ var tmuxGonePrefixes = []string{
 	"no server running on ",
 	"server exited unexpectedly",
 	"lost server",
-	"can't find pane",
+	tmuxNoPane,
+}
+
+// tmuxNoPane is the answer of a tmux server that has no such pane.
+const tmuxNoPane = "can't find pane"
+
+// tmuxSaysNoPane reports whether a line of tmux's stderr is that answer. A line
+// that holds the words further on, in the path of a socket, is not.
+func tmuxSaysNoPane(detail string) bool {
+	return slices.ContainsFunc(strings.Split(detail, "\n"), func(line string) bool {
+		return strings.HasPrefix(strings.TrimSpace(line), tmuxNoPane)
+	})
 }
 
 // tmuxConnectGoneReasons are the reasons, in tmux's own words, for which a
@@ -557,8 +590,8 @@ func (t *tmuxClient) captureLastLines(ctx context.Context, socket, bareID string
 // or a full-screen program's, and a shell's output ends at the cursor.
 func (t *tmuxClient) BottomLines(ctx context.Context, paneID string) (bottomRead, error) {
 	socket, bareID := parseTarget(paneID)
-	out, err := t.runWithSocket(ctx, socket, "display-message", "-p", "-t", bareID,
-		"#{cursor_y} #{history_size}")
+	place := []string{"display-message", "-p", "-t", bareID, "#{cursor_y} #{history_size}"}
+	out, err := t.runWithSocket(ctx, socket, place...)
 	if err != nil {
 		return bottomRead{}, err
 	}
@@ -566,12 +599,31 @@ func (t *tmuxClient) BottomLines(ctx context.Context, paneID string) (bottomRead
 	if _, err := fmt.Sscanf(strings.TrimSpace(out), "%d %d", &y, &history); err != nil {
 		return bottomRead{}, fmt.Errorf("%s: unreadable cursor position", multiplexerRefused)
 	}
-	text, err := t.runWithSocket(ctx, socket, "capture-pane", "-t", bareID, "-p", "-J",
-		"-S", strconv.Itoa(y-(bottomRowLimit-1)), "-E", strconv.Itoa(y))
+	// The cursor's row is read by itself too, since -J joins a blank row to a
+	// wrapped one above it. The cursor's place comes last: when it is another one
+	// than before, the row read may not be the cursor's.
+	row := strconv.Itoa(y)
+	args := []string{"capture-pane", "-t", bareID, "-p", "-J", "-S", strconv.Itoa(y - (bottomRowLimit - 1)), "-E", row,
+		";", "capture-pane", "-t", bareID, "-p", "-S", row, "-E", row, ";"}
+	text, err := t.rawOutput(ctx, socket, append(args, place...)...)
 	if err != nil {
 		return bottomRead{}, err
 	}
-	return bottomRead{Lines: paneLines(text), Rows: min(history+y+1, bottomRowLimit)}, nil
+	text, now := cutLastLine(text)
+	text, cursorRow := cutLastLine(text)
+	return bottomRead{
+		Lines:       paneLines(text),
+		Rows:        min(history+y+1, bottomRowLimit),
+		CursorBlank: now != out || strings.TrimSpace(cursorRow) == "",
+	}, nil
+}
+
+// cutLastLine cuts the last line off text in which every line ends with a
+// newline.
+func cutLastLine(text string) (rest, last string) {
+	text = strings.TrimSuffix(text, "\n")
+	i := strings.LastIndex(text, "\n") + 1
+	return text[:i], text[i:]
 }
 
 // markPaneOwned records that we created a pane, so that reuse and teardown can
@@ -1592,10 +1644,13 @@ func (t *tmuxClient) GetPaneState(ctx context.Context, paneID string) (*PaneStat
 	// output cannot drop it.
 	out, err := t.runWithSocket(ctx, socket, "display-message", "-p", "-t", bareID,
 		"#{pane_tty}\t#{pane_pid}\t#{pane_dead}\t#{pane_dead_status}")
-	if errors.Is(err, errTmuxGone) {
+	if gone := (goneError{}); errors.As(err, &gone) {
 		// The pane is gone, or the server it lived on exited — which is what an
 		// isolated server does when its last pane's shell exits.
-		return nil, errPaneGone
+		if gone.noPane {
+			return nil, errPaneGone
+		}
+		return nil, errServerGone
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get pane state: %w", err)
